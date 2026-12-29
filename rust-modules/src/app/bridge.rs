@@ -673,6 +673,7 @@ impl Bridge {
             HomeTab::Playlists => self.chrome.playlist_server().is_some(),
             HomeTab::LiveTv => self.chrome.live_server().is_some(),
             HomeTab::Favourites => self.chrome.playlist_server().is_some(),
+            HomeTab::Online => true,
             _ => true,
         }
     }
@@ -840,6 +841,7 @@ impl Bridge {
                 AppArg::Playlists { .. } => HomeTab::Playlists,
                 AppArg::LiveTv { .. } => HomeTab::LiveTv,
                 AppArg::Favourites { .. } => HomeTab::Favourites,
+                AppArg::Online => HomeTab::Online,
                 _ => HomeTab::Home,
             };
             d.nav.tabs.strip_fallback = Some(tab.strip_elem());
@@ -1571,6 +1573,64 @@ impl Bridge {
                     let _ = reply.send(crate::jf::favourites::list(sid));
                     nj_machine::idle::invalidate();
                 });
+            }
+            AppFx::Online(cmd) => {
+                use crate::screens::registry::OnlineCmd;
+                match cmd {
+                    OnlineCmd::LoadShelves { reply } => {
+                        nj_base::task::spawn_small("online-shelves", move || {
+                            let _ = reply.send(crate::online::home_shelves());
+                            nj_machine::idle::invalidate();
+                        });
+                    }
+                    OnlineCmd::Search { query, reply } => {
+                        nj_base::task::spawn_small("online-search", move || {
+                            let _ = reply.send(crate::online::search(&query));
+                            nj_machine::idle::invalidate();
+                        });
+                    }
+                    OnlineCmd::LoadDetails { kind, tmdb_id, reply } => {
+                        nj_base::task::spawn_small("online-details", move || {
+                            let _ = reply.send(crate::online::details(kind, tmdb_id));
+                            nj_machine::idle::invalidate();
+                        });
+                    }
+                    OnlineCmd::LoadSeasons { tmdb_id, reply } => {
+                        nj_base::task::spawn_small("online-seasons", move || {
+                            let _ = reply.send(crate::online::seasons(tmdb_id));
+                            nj_machine::idle::invalidate();
+                        });
+                    }
+                    OnlineCmd::SearchReleases { card, season, episode, reply } => {
+                        nj_base::task::spawn_small("online-releases", move || {
+                            let _ = reply.send(crate::online::search_releases(&card, season, episode));
+                            nj_machine::idle::invalidate();
+                        });
+                    }
+                    OnlineCmd::PrepareStream { release, kind, title, season, episode, reply } => {
+                        nj_base::task::spawn_small("online-prepare", move || {
+                            let _ = reply.send(crate::online::prepare_stream(&release, kind, &title, season, episode));
+                            nj_machine::idle::invalidate();
+                        });
+                    }
+                    OnlineCmd::AddToWatchlist { card, reply } => {
+                        nj_base::task::spawn_small("online-watchlist", move || {
+                            let _ = reply.send(crate::online::add_to_watchlist(&card));
+                            nj_machine::idle::invalidate();
+                        });
+                    }
+                    OnlineCmd::SaveAndTest { url, api_key, reply } => {
+                        nj_base::task::spawn_small("online-settings", move || {
+                            let cfg = crate::online::OnlineConfig { url, api_key };
+                            let res = match crate::online::save_config(cfg.clone()) {
+                                Ok(()) => crate::online::status(Some(&cfg)).map_err(|e| e.message()),
+                                Err(e) => Err(e),
+                            };
+                            let _ = reply.send(res);
+                            nj_machine::idle::invalidate();
+                        });
+                    }
+                }
             }
             AppFx::Store(id, cmd) => out.push(Fx::Deliver(MachineId::Store(id.ord()), Delivery::Machine(AppMsg::Store(cmd)))),
             AppFx::StoreWork(work) => out.push(Fx::Deliver(
@@ -2693,6 +2753,7 @@ fn pill_of_arg(arg: &AppArg, rig: &Bridge) -> Option<usize> {
         AppArg::Playlists { item: None, .. } => HomeTab::Playlists,
         AppArg::LiveTv { .. } => HomeTab::LiveTv,
         AppArg::Favourites { .. } => HomeTab::Favourites,
+        AppArg::Online => HomeTab::Online,
         AppArg::Library => {
             let directory = rig.directory.view();
             HomeTab::library(directory.sections().get(directory.current()?)?.kind)
@@ -2741,6 +2802,7 @@ pub(crate) fn nav_tab(
             let Some(sid) = rig.chrome.playlist_server() else { return };
             AppArg::Favourites { sid }
         }
+        HomeTab::Online => AppArg::Online,
     };
     nav_peer(d, arg, ret);
 }
@@ -3089,8 +3151,8 @@ pub(crate) fn text_field_owns_input(d: &Dispatcher<AppHost>) -> bool {
             && d.top_screen().and_then(|screen| screen.as_any())
                 .is_some_and(|screen| screen.is::<crate::screens::jf_login::JfLoginScreen>()))
         // A family page answers to the surface, which has no way to name its type from here.
-        || (!d.surface_up() && matches!(d.top_arg(), Some(AppArg::Playlists { item: None, .. })))
-        || matches!(d.top_surface_name(), Some(crate::screens::root_back::NAME | crate::screens::playlists::ADD_NAME))
+        || (!d.surface_up() && matches!(d.top_arg(), Some(AppArg::Playlists { item: None, .. } | AppArg::Online)))
+        || matches!(d.top_surface_name(), Some(crate::screens::root_back::NAME | crate::screens::playlists::ADD_NAME | crate::screens::online_settings::NAME))
 }
 
 /// **Does the page under the pointer glide at the screen's edges?** No surface is up and the top

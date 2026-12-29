@@ -748,7 +748,7 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
         match request {
             ContentReq::MainTab(tab) => {
                 if matches!(app.route(), AppArg::Playlists { item: None, .. } | AppArg::LiveTv { .. }
-                    | AppArg::Favourites { .. })
+                    | AppArg::Favourites { .. } | AppArg::Online)
                     && app.bridge.search_tab_available(tab) {
                     bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, Some(HomeTab::Home), Some(ret));
                 }
@@ -778,6 +778,8 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::LiveTv), Some(ret)),
             ContentReq::Back if matches!(app.route(), AppArg::Favourites { .. }) =>
                 bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::Favourites), Some(ret)),
+            ContentReq::Back if matches!(app.route(), AppArg::Online) =>
+                bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::Online), Some(ret)),
             ContentReq::Back if app.pages.nav.pending_surface().is_some() =>
                 app.pages.request_with_return(source, NavOp::Dismiss(app.pages.nav.pending_surface().unwrap()), ret),
             // The chrome question (`Nav::Back { bar }`) is not asked here any more: the container
@@ -900,6 +902,38 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 };
                 let subject = subject.as_ref().map(|(sid, rk)| (*sid, rk.as_str()));
                 bridge::open_content_panel(&mut app.pages, instance, subject, panel);
+            }
+            ContentReq::OpenOnlineDetail(arg) => {
+                halt_preview(app);
+                bridge::nav_push_with_return(&mut app.pages, AppArg::OnlineDetail(arg), ret);
+            }
+            ContentReq::OpenVideolibarrSettings => {
+                halt_preview(app);
+                bridge::open_settings_at(&mut app.pages, crate::screens::family::SettingsPage::Videolibarr);
+            }
+            ContentReq::PlayOnline { title, ctx, url, decl } => {
+                halt_preview(app);
+                let mounted = bridge::player(&app.pages).is_some();
+                let _ = clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted);
+                if crate::route::request_play_direct(
+                    &mut app.player.session,
+                    app.bridge.metadata_mut(),
+                    &title,
+                    &ctx,
+                    &url,
+                    &decl,
+                ) {
+                    start_playback(
+                        &mut app.player.session,
+                        &mut app.adapters.player,
+                        0,
+                        super::playback::Origin::Here,
+                        page_play_hud_ms(),
+                        Some(ret),
+                        &mut app.pages,
+                        &mut app.bridge,
+                    );
+                }
             }
             ContentReq::ItemMenu(arg) => {
                 halt_preview(app);

@@ -46,7 +46,7 @@ fn home_command(command: &crate::screens::registry::HomeCmd) -> Value {
         HomeCmd::FocusGrid { row,col } => json!({"focus_grid":[row,col]}),
         HomeCmd::Hero => json!("hero"),
         HomeCmd::FocusStrip(tab) => json!({"focus_strip":match tab {
-            HomeTab::Home => "home", HomeTab::Movies => "movies", HomeTab::Shows => "shows", HomeTab::Search => "search", HomeTab::Playlists => "playlists", HomeTab::Others => "others", HomeTab::LiveTv => "livetv", HomeTab::Favourites => "favourites" }}),
+            HomeTab::Home => "home", HomeTab::Movies => "movies", HomeTab::Shows => "shows", HomeTab::Search => "search", HomeTab::Playlists => "playlists", HomeTab::Others => "others", HomeTab::LiveTv => "livetv", HomeTab::Favourites => "favourites", HomeTab::Online => "online" }}),
         HomeCmd::Flip(delta) => json!({"flip":delta}),
         HomeCmd::SelectHero(index) => json!({"select_hero":index}),
         HomeCmd::PinHero(index) => json!({"pin_hero":index}),
@@ -220,6 +220,9 @@ fn content_request(request: &crate::screens::registry::ContentReq) -> Result<Val
         }}),
         // Full playback still needs its own controlled bootstrap and resource/result contract.
         ContentReq::Play { .. } => return Err("unsupported controlled playback effect"),
+        ContentReq::OpenOnlineDetail(_)
+        | ContentReq::OpenVideolibarrSettings
+        | ContentReq::PlayOnline { .. } => return Err("unsupported controlled online effect"),
     })
 }
 
@@ -231,6 +234,7 @@ pub(crate) fn app(effect: &AppFx) -> Result<Value, &'static str> {
         AppFx::Playlist { .. } => return Err("unsupported controlled playlist effect"),
         AppFx::Favourite { .. } | AppFx::FavouriteState { .. } | AppFx::Favourites { .. } =>
             return Err("unsupported controlled favourites effect"),
+        AppFx::Online(_) => return Err("unsupported controlled online effect"),
         AppFx::JfAuth(_) => return Err("unsupported controlled Jellyfin sign-in effect"),
         AppFx::Store(id, command) => json!({"store":id.ord().0,"command":store(command)?}),
         AppFx::StoreWork(work) => json!({"work":work_value(work)?}),

@@ -158,6 +158,8 @@ pub(crate) enum AppFx {
         sid: crate::catalog::ServerId,
         reply: std::sync::mpsc::Sender<Option<crate::jf::favourites::Favourites>>,
     },
+    /// Videolibarr online catalog & TorrServer requests executed off the loop.
+    Online(OnlineCmd),
     /// A store command, executed as a `Deliver` to the store machine in the same drain.
     Store(StoreId, StoreCmd),
     /// Poll only the store work this visible route owns, after its read-only step returns.
@@ -182,6 +184,71 @@ pub(crate) enum AppFx {
     /// The Jellyfin sign-in screen's network steps and its handoff — see [`JfAuthCmd`].
     JfAuth(JfAuthCmd),
     RemoteSubtitle(crate::metadata::subtitle_download::Command),
+}
+
+/// Asynchronous commands for the Videolibarr online catalog & TorrServer streaming flow.
+pub(crate) enum OnlineCmd {
+    LoadShelves {
+        reply: std::sync::mpsc::Sender<Result<Vec<crate::online::OnlineShelf>, crate::online::ApiError>>,
+    },
+    Search {
+        query: String,
+        reply: std::sync::mpsc::Sender<Result<Vec<crate::online::OnlineCard>, crate::online::ApiError>>,
+    },
+    LoadDetails {
+        kind: crate::online::OnlineKind,
+        tmdb_id: i64,
+        reply: std::sync::mpsc::Sender<Result<crate::online::OnlineDetails, crate::online::ApiError>>,
+    },
+    LoadSeasons {
+        tmdb_id: i64,
+        reply: std::sync::mpsc::Sender<Result<Vec<crate::online::OnlineSeason>, crate::online::ApiError>>,
+    },
+    SearchReleases {
+        card: crate::online::OnlineCard,
+        season: Option<i32>,
+        episode: Option<i32>,
+        reply: std::sync::mpsc::Sender<Result<Vec<crate::online::OnlineRelease>, crate::online::ApiError>>,
+    },
+    PrepareStream {
+        release: crate::online::OnlineRelease,
+        kind: crate::online::OnlineKind,
+        title: String,
+        season: Option<i32>,
+        episode: Option<i32>,
+        reply: std::sync::mpsc::Sender<Result<crate::online::PreparedStream, crate::online::ApiError>>,
+    },
+    AddToWatchlist {
+        card: crate::online::OnlineCard,
+        reply: std::sync::mpsc::Sender<Result<i64, crate::online::ApiError>>,
+    },
+    SaveAndTest {
+        url: String,
+        api_key: String,
+        reply: std::sync::mpsc::Sender<Result<crate::online::StreamStatus, String>>,
+    },
+}
+
+/// Argument for `AppArg::OnlineDetail` — identifies a TMDB movie or series card.
+#[derive(Clone)]
+pub(crate) struct OnlineDetailArg {
+    pub card: crate::online::OnlineCard,
+}
+
+impl PartialEq for OnlineDetailArg {
+    fn eq(&self, other: &Self) -> bool {
+        self.card.tmdb_id == other.card.tmdb_id && self.card.kind == other.card.kind
+    }
+}
+impl Eq for OnlineDetailArg {}
+
+impl LogicalState for OnlineDetailArg {
+    fn write(&self, c: &mut Canon) {
+        c.u64(self.card.tmdb_id as u64).str(self.card.kind.as_str());
+    }
+    fn probe(&self, out: &mut String) {
+        out.push_str(&format!("online_detail:{}:{}", self.card.kind.as_str(), self.card.tmdb_id));
+    }
 }
 
 /// **What the Jellyfin sign-in screen asks for.** Every network step runs on a worker
@@ -428,6 +495,8 @@ pub(crate) enum HomeTab {
     LiveTv,
     /// The signed-in Jellyfin user's favourites ([`crate::screens::favourites`]).
     Favourites,
+    /// Videolibarr online catalog & TorrServer streaming ([`crate::screens::online`]).
+    Online,
 }
 
 impl HomeTab {
@@ -446,12 +515,13 @@ impl HomeTab {
             Self::Others => 6,
             Self::LiveTv => 7,
             Self::Favourites => 8,
+            Self::Online => 9,
         }
     }
 
     pub(crate) fn from_strip_elem(elem: u32) -> Option<Self> {
         [Self::Home, Self::Movies, Self::Shows, Self::Search, Self::Playlists, Self::Others, Self::LiveTv,
-            Self::Favourites]
+            Self::Favourites, Self::Online]
             .into_iter().find(|tab| tab.strip_elem() == elem)
     }
 }
@@ -1147,6 +1217,17 @@ pub(crate) enum ContentReq {
     /// "page-owned panels"). The page names WHICH and supplies whatever the panel needs to place
     /// itself; the loop knows the style and the page's identity, so neither is on this request.
     Panel(ContentPanel),
+    /// Open the Videolibarr online title detail page (`AppArg::OnlineDetail`).
+    OpenOnlineDetail(OnlineDetailArg),
+    /// Open the Videolibarr Settings page directly (`SettingsPage::Videolibarr`).
+    OpenVideolibarrSettings,
+    /// Direct-play a prepared TorrServer HTTP stream in the native hardware player.
+    PlayOnline {
+        title: String,
+        ctx: String,
+        url: String,
+        decl: crate::online::PlaybackDecl,
+    },
 }
 
 /// **Which page-owned panel [`ContentReq::Panel`] asks for** — any content page's, not one
@@ -1628,6 +1709,10 @@ pub(crate) enum AppArg {
     LiveTv { sid: crate::catalog::ServerId },
     /// The Favourites tab of a signed-in Jellyfin server (`screens::favourites`).
     Favourites { sid: crate::catalog::ServerId },
+    /// The Videolibarr online catalog tab (`screens::online`).
+    Online,
+    /// Online movie/series details & torrent release picker (`screens::online_detail`).
+    OnlineDetail(OnlineDetailArg),
     /// The item context menu (`screens::item_menu`), presented on the shared `ModalStack` over
     /// whichever card surface the hold happened on. **Everything the popover is about travels on
     /// the argument** — the row, its server, the anchor it hangs beside, and the two bits an
@@ -1701,7 +1786,7 @@ pub(crate) enum AppArg {
 pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,Search,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(quality:bool)},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
-     Playlists{sid:u32,item:Option<str>},LiveTv{sid:u32},Favourites{sid:u32},TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
+     Playlists{sid:u32,item:Option<str>},LiveTv{sid:u32},Favourites{sid:u32},Online,OnlineDetail{tmdb_id:i64,kind:str},TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool},\
      Versions{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
@@ -1732,6 +1817,8 @@ impl LogicalState for AppArg {
             }
             Self::LiveTv { sid } => { c.u32(37).u32(u32::from(sid.raw())); }
             Self::Favourites { sid } => { c.u32(38).u32(u32::from(sid.raw())); }
+            Self::Online => { c.u32(39); }
+            Self::OnlineDetail(arg) => { c.u32(40); arg.write(c); }
             Self::AccountMenu => { c.u32(8); }
             Self::ItemMenu(arg) => { c.u32(9); arg.write(c); }
             // The seven PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
@@ -1762,12 +1849,13 @@ impl crate::ui::screen::ScreenArg for AppArg {
     fn chrome(&self) -> Chrome {
         match self {
             AppArg::Home | AppArg::Library | AppArg::Search | AppArg::Playlists { item: None, .. }
-            | AppArg::LiveTv { .. } | AppArg::Favourites { .. } => Chrome::TabBar,
+            | AppArg::LiveTv { .. } | AppArg::Favourites { .. } | AppArg::Online => Chrome::TabBar,
             AppArg::Login
             | AppArg::Profiles
             | AppArg::Onboard
             | AppArg::Player
             | AppArg::Content(_)
+            | AppArg::OnlineDetail(_)
             | AppArg::Settings(_)
             | AppArg::FirstRunConsent(_)
             | AppArg::LibraryMenu(_)
@@ -1807,6 +1895,8 @@ impl crate::ui::screen::ScreenArg for AppArg {
             AppArg::Playlists { .. } => 36,
             AppArg::LiveTv { .. } => 37,
             AppArg::Favourites { .. } => 38,
+            AppArg::Online => 39,
+            AppArg::OnlineDetail(_) => 40,
             AppArg::AccountMenu => 19,
             // One id for all three entry points (a card, an episode still, a season tab): they are
             // three row sets of ONE screen, and `same_instance` must never let the container think
@@ -1850,6 +1940,9 @@ impl crate::ui::screen::ScreenArg for AppArg {
         // exists for).
         if let (Self::Playlists { sid: a, item: left }, Self::Playlists { sid: b, item: right }) = (self, other) {
             return a == b && left == right;
+        }
+        if let (Self::OnlineDetail(a), Self::OnlineDetail(b)) = (self, other) {
+            return a == b;
         }
         if let (Self::PlayerOverlay(a), Self::PlayerOverlay(b)) = (self, other) {
             return a.kind.slot() == b.kind.slot();
@@ -1935,6 +2028,8 @@ where
             AppArg::Playlists { sid, item } => Box::new(crate::screens::playlists::PlaylistsScreen::new(entry, id, *sid, item.clone())),
             AppArg::LiveTv { sid } => Box::new(crate::screens::livetv::LiveTvScreen::new(entry, *sid)),
             AppArg::Favourites { sid } => Box::new(crate::screens::favourites::FavouritesScreen::new(entry, *sid)),
+            AppArg::Online => Box::new(crate::screens::online::OnlineScreen::new(entry, id)),
+            AppArg::OnlineDetail(arg) => Box::new(crate::screens::online_detail::OnlineDetailScreen::new(entry, arg.card.clone())),
             AppArg::AccountMenu => Box::new(crate::screens::account_menu::AccountMenuScreen::new(entry)),
             AppArg::ItemMenu(arg) => Box::new(crate::screens::item_menu::ItemMenuScreen::new(entry, arg.clone())),
             AppArg::PlayerOverlay(arg) => Box::new(
@@ -2158,6 +2253,8 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             AppArg::Playlists { item: None, .. }
             | AppArg::LiveTv { .. }
             | AppArg::Favourites { .. }
+            | AppArg::Online
+            | AppArg::OnlineDetail(_)
             | AppArg::Login
             | AppArg::Profiles
             | AppArg::Onboard
@@ -2229,6 +2326,8 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
     crate::screens::playlists::SHAPE,
     crate::screens::livetv::SHAPE,
     crate::screens::favourites::SHAPE,
+    crate::screens::online::SHAPE,
+    crate::screens::online_detail::SHAPE,
 ];
 
 /// The pin over [`SCREEN_SHAPES`] — bump it in the same edit that adds an entry, and say why.
@@ -2392,7 +2491,7 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // what it was to restore; the detail page records the season and episode it is to be opened at, and
 // whether another page was on top.
 // Previous pin: 0x4634c5009fe21e42.
-const SCREEN_SHAPES_PIN: u64 = 0x50c61dd10460e53d;
+const SCREEN_SHAPES_PIN: u64 = 11_753_872_115_036_361_058;
 
 #[cfg(test)]
 mod arg_tests {

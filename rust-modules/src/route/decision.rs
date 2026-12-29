@@ -106,6 +106,9 @@ pub(crate) struct PlaybackSession {
     pub(crate) sleep: super::SleepTimer,
     /// Frozen for one logical playback, including its retries and track changes.
     direct_play_mode: DirectPlayMode,
+    /// True only while playing a direct external HTTP stream (e.g. TorrServer / Online tab)
+    /// that has no Jellyfin/Plex server behind it.
+    direct_external: bool,
     /// This playback was refused by the cached device sandbox preflight. No Engine exists.
     /// Cleared with the playback verdict on exit/reset, never a process-global error latch.
     pub(crate) jail_load_blocked: bool,
@@ -453,6 +456,7 @@ impl PlaybackSession {
         cinema: None,
         sleep: super::SleepTimer::OFF,
         direct_play_mode: DirectPlayMode::Auto,
+        direct_external: false,
         jail_load_blocked: false,
         native_start_refused: None,
         finished: false,
@@ -608,11 +612,13 @@ impl PlaybackSession {
             resolved_as_preview,
             attempt_caps,
             open_recovery,
+            direct_external,
         } = self;
         PlaybackSession {
             cinema: cinema.clone(),
             sleep: *sleep,
             direct_play_mode: *direct_play_mode,
+            direct_external: *direct_external,
             jail_load_blocked: *jail_load_blocked,
             native_start_refused: *native_start_refused,
             finished: *finished,
@@ -4883,6 +4889,89 @@ pub(crate) fn set_stream_declaration(
     )
 }
 
+/// Start a direct HTTP stream (used by Videolibarr / TorrServer online playback).
+///
+/// Clears any prior Jellyfin/Plex session state so timeline reporting, scrobbling, and
+/// server transcode stops never fire for an external stream, installs HUD title/context,
+/// declares video/audio/raster metadata for Starfish, and publishes the stream URL.
+pub(crate) fn is_direct_external(ps: &PlaybackSession) -> bool {
+    ps.direct_external
+}
+
+pub(crate) fn request_play_direct(
+    ps: &mut PlaybackSession,
+    meta: &mut crate::stores::metadata::MetadataStore,
+    title: &str,
+    ctx: &str,
+    url: &str,
+    decl: &crate::online::PlaybackDecl,
+) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    {
+        let s = &mut *ps;
+        s.cinema = None;
+        s.request = None;
+        s.direct_external = true;
+        s.requested_resume_ns = 0;
+        s.cur_rk.clear();
+        s.cur_sid = ServerId::UNSET;
+        s.tsession.clear();
+        s.cur_audio = None;
+        s.cur_sub_sid = 0;
+        s.cur_sub_sidecar = false;
+        s.cur_sub_delivery = None;
+        s.cur_enhancement = EnhancementOutcome::Off;
+        s.up_next = None;
+        s.queue = SharedQueue::EMPTY;
+        s.play_verdict = None;
+        s.jail_load_blocked = false;
+        s.native_start_refused = None;
+        s.finished = false;
+        s.engine_failure = None;
+        s.resolve_failed = None;
+        unsafe {
+            set_c(s.title.as_mut_ptr(), s.title.len(), title);
+            set_c(s.ctxline.as_mut_ptr(), s.ctxline.len(), ctx);
+        }
+    }
+    meta.run(crate::stores::metadata::MetadataCmd::RetirePlayingItem);
+    meta.run(crate::stores::metadata::MetadataCmd::SetNowPlaying(None));
+    crate::player::reset_audio_track();
+    crate::player::reset_subtitle();
+
+    let dovi = if decl.dovi_profile > 0 {
+        crate::metadata::Dovi {
+            present: true,
+            profile: i64::from(decl.dovi_profile),
+            bl_compat: match decl.dovi_profile {
+                8 => 1,
+                7 => 6,
+                _ => 0,
+            },
+            el_present: decl.dovi_profile == 7,
+            ..Default::default()
+        }
+    } else {
+        crate::metadata::Dovi::default()
+    };
+    let vcodec = if decl.vcodec.is_empty() { "h264" } else { decl.vcodec.as_str() };
+    let acodec = if decl.acodec.is_empty() { "aac" } else { decl.acodec.as_str() };
+    let fps = 24.0;
+    let (width, height) = if decl.is_4k { (3840u16, 2160u16) } else { (1920u16, 1080u16) };
+
+    if !set_stream_declaration(ps, vcodec, acodec, fps, dovi, decl.atmos) {
+        // Fallback without DV if the panel declines a DV profile declaration (e.g. P7).
+        if !set_stream_declaration(ps, vcodec, acodec, fps, crate::metadata::Dovi::default(), decl.atmos) {
+            return false;
+        }
+    }
+    set_stream_source_raster(ps, width, height);
+    set_url(ps, url);
+    true
+}
+
 fn set_stream_declaration_with_capability(
     ps: &mut PlaybackSession,
     vc: &str,
@@ -6677,6 +6766,7 @@ fn request_play_inner(
             s.cinema = None;
         }
         s.request = Some(request.clone());
+        s.direct_external = false;
         s.requested_resume_ns = resume_ns;
         // SAFETY: `s.title`/`s.ctxline` are exactly the fixed C buffers `set_c` is given the length
         // of, taken from the arrays themselves so the two can never disagree.
@@ -7353,6 +7443,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             cinema: s.cinema.take(),
             sleep: s.sleep,
             direct_play_mode: plan.direct_play_mode,
+            direct_external: false,
             jail_load_blocked: false,
             native_start_refused: None,
             finished: false,
@@ -9064,8 +9155,17 @@ pub(crate) fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSessio
 /// direct-playable; else a server re-transcode with that stream selected. `audio.ordinal` is the
 /// CONTAINER audio ordinal (the menu converts its row via metadata::audio_ordinal); `audio` itself
 /// is the frozen `CarriedAudio` snapshot (issue #266) the menu built via `CarriedAudio::from_stream`.
+/// Seed initial active audio track for a direct external stream (TorrServer/Online)
+/// once FFmpeg discovers the container's tracks.
+pub(crate) fn seed_direct_audio(ps: &mut PlaybackSession, audio: CarriedAudio) {
+    if ps.direct_external && ps.cur_audio.is_none() {
+        ps.cur_audio = Some(audio);
+    }
+}
+
 pub(crate) fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAudio) {
-    if forced_direct_play(ps) && !audio_track_direct_plays(ps, &audio.codec, audio.channels) {
+    let direct_external = ps.direct_external;
+    if !direct_external && forced_direct_play(ps) && !audio_track_direct_plays(ps, &audio.codec, audio.channels) {
         ps.play_verdict = Some(PlayVerdict::Forced(ForcedFailure::AudioNeedsConversion));
         return;
     }
@@ -9110,7 +9210,7 @@ pub(crate) fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAud
         }
     }
     let stream_id = audio.sid;
-    let native = family == RouteFamily::Direct && direct_plays;
+    let native = direct_external || (family == RouteFamily::Direct && direct_plays);
     let (ordinal, codec) = (audio.ordinal, audio.codec.clone());
     { let s = &mut *ps; s.cur_audio = Some(audio) };
     // The new track may change what the enhancement offer says (capability, candidate). If the

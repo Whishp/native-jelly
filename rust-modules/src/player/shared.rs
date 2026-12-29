@@ -6,6 +6,17 @@
 //! retirement drains an event already inside that epoch and rejects every later event, so stable
 //! storage is not mistaken for permission to mutate the next playback.
 use crate::metadata::track_names::TrackNames;
+
+/// Container audio & subtitle tracks discovered directly by FFmpeg on stream open.
+///
+/// Consumed on the main thread when playing a direct external stream (e.g. TorrServer/Online)
+/// that has no Jellyfin/Plex server metadata, so the native Audio/Subtitles HUD picker works.
+#[derive(Clone)]
+pub(crate) struct DiscoveredTracks {
+    pub audio: Vec<crate::metadata::Stream>,
+    pub subs: Vec<crate::metadata::Stream>,
+    pub active_audio_ordinal: Option<usize>,
+}
 use nj_net::stream::HttpStream;
 use std::ffi::CString;
 use std::sync::atomic::{
@@ -659,6 +670,8 @@ pub(crate) struct Shared {
     /// picker's rows are the only place this reaches, and only on DIRECT PLAY: a transcode is a
     /// remux the server built, and its tags are whatever the server put there.
     pub track_names: Mutex<TrackNames>,
+    /// Container audio & subtitle metadata discovered by FFmpeg for direct external streams.
+    pub discovered_tracks: Mutex<Option<DiscoveredTracks>>,
     #[cfg(test)]
     pub sub_cues: Mutex<Vec<SubCue>>,
     pub ass_sources: Mutex<super::ass_source::Store>,
@@ -988,6 +1001,7 @@ impl Shared {
             playback_trace: Mutex::new(super::report::PlaybackTrace::new()),
             desired_sub_idx: AtomicI32::new(-1),
             track_names: Mutex::new(TrackNames::new()),
+            discovered_tracks: Mutex::new(None),
             #[cfg(test)]
             sub_cues: Mutex::new(Vec::new()),
             ass_sources: Mutex::new(super::ass_source::Store::new()),
@@ -1679,6 +1693,9 @@ impl Shared {
         // session that ends with a transcode reload would otherwise leave the direct-play file's
         // names sitting under the server's own track list.
         *self.track_names.lock().unwrap() = TrackNames::new();
+        if !for_reload {
+            *self.discovered_tracks.lock().unwrap() = None;
+        }
         self.file_size.store(0, Ordering::Relaxed);
         self.video_w.store(0, Ordering::Relaxed);
         self.video_h.store(0, Ordering::Relaxed);

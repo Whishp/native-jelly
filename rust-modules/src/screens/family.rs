@@ -90,6 +90,8 @@ pub(crate) enum SettingsPage {
     Picker(PickerKind),
     /// What BACK does at a root (`screens::root_back`).
     RootBack,
+    /// Videolibarr server URL & API key for the Online tab (`screens::online_settings`).
+    Videolibarr,
 }
 
 /// Which preference a [`SettingsPage::Picker`] edits. The parent page (`Playback` for the local ones,
@@ -161,6 +163,7 @@ impl ScreenArg for SettingsPage {
             SettingsPage::ConsentStage(_) => 107,
             SettingsPage::Picker(_) => 112,
             SettingsPage::RootBack => 113,
+            SettingsPage::Videolibarr => 114,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -197,7 +200,8 @@ impl LogicalState for SettingsPage {
             | SettingsPage::Privacy
             | SettingsPage::Legal
             | SettingsPage::About
-            | SettingsPage::RootBack => 0,
+            | SettingsPage::RootBack
+            | SettingsPage::Videolibarr => 0,
             SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) => *i,
             SettingsPage::Picker(kind) => *kind as u8,
         });
@@ -218,6 +222,7 @@ impl LogicalState for SettingsPage {
             SettingsPage::ConsentStage(_) => "stage",
             SettingsPage::Picker(_) => "picker",
             SettingsPage::RootBack => "root-back",
+            SettingsPage::Videolibarr => "videolibarr",
         });
         if let SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) = self {
             out.push_str(&format!("[{i}]"));

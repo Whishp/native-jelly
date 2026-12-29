@@ -1609,6 +1609,40 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         if playback_may_run(app) {
             if is_started() {
                 crate::player::pump(&mut app.player.session, &mut app.adapters.player, fr.now);
+                // Direct external playback (TorrServer/Online) has no Jellyfin/Plex server
+                // metadata: install FFmpeg's discovered container audio & subtitle streams into
+                // MetadataStore so the native HUD track picker works identically.
+                if crate::route::is_direct_external(&app.player.session) {
+                    if let Some(tracks) = crate::player::take_discovered_tracks() {
+                        if let Some(ord) = tracks.active_audio_ordinal {
+                            if let Some(st) = tracks.audio.get(ord) {
+                                crate::route::seed_direct_audio(
+                                    &mut app.player.session,
+                                    crate::route::CarriedAudio::from_stream(st, ord as i32),
+                                );
+                            }
+                        }
+                        let item = crate::metadata::PlayingItem {
+                            sid: crate::catalog::ServerId::UNSET,
+                            rk: String::new(),
+                            part: String::new(),
+                            audio: tracks.audio,
+                            subs: tracks.subs,
+                            video_fps: 0.0,
+                            width: 0,
+                            height: 0,
+                            bitrate: 0,
+                            dovi: Default::default(),
+                            markers: Vec::new(),
+                            chapters: Vec::new(),
+                            blur: None,
+                        };
+                        app.bridge.metadata_mut().run(
+                            crate::stores::metadata::MetadataCmd::InstallPlaying(Some(item)),
+                        );
+                        nj_machine::idle::invalidate();
+                    }
+                }
             }
             // Outside `is_started`: a refused preview landing or a stale machine has no engine,
             // and is exactly what must still be settled back to Idle.
@@ -2814,6 +2848,8 @@ pub(crate) unsafe fn report(app: &mut App, fr: &mut Frame) {
                 AppArg::Playlists { item: None, .. } => crate::focusprobe::Screen::Playlists,
                 AppArg::LiveTv { .. } => crate::focusprobe::Screen::LiveTv,
                 AppArg::Favourites { .. } => crate::focusprobe::Screen::Favourites,
+                AppArg::Online => crate::focusprobe::Screen::Online,
+                AppArg::OnlineDetail(_) => crate::focusprobe::Screen::OnlineDetail,
                 // The same words the heartbeat's `overlay=` uses, and — since phase 9 — from the
                 // same place: the SURFACE that is up. There is no second table; see
                 // `heartbeat_word_tests::focusprobe_player_overlay_delegates_to_the_shared_overlay_word_function`.

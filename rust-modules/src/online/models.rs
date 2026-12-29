@@ -1,0 +1,746 @@
+//! Typed DTOs for `videolibarr` catalog, release search, and TorrServer stream responses.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum OnlineKind {
+    Movie,
+    Series,
+}
+
+impl OnlineKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Series => "series",
+        }
+    }
+
+    pub(crate) fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("series") || s.eq_ignore_ascii_case("tv") {
+            Self::Series
+        } else {
+            Self::Movie
+        }
+    }
+}
+
+/// Convert TMDB full image URL or `/api/img/...` path into a relative `/api/img/...` path
+/// served by `videolibarr`'s local disk image cache.
+pub(crate) fn normalize_img_path(raw: Option<&str>) -> String {
+    let s = raw.unwrap_or("").trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.starts_with("/api/img/") {
+        return s.to_owned();
+    }
+    if let Some(rest) = s.strip_prefix("https://image.tmdb.org/t/p/") {
+        return format!("/api/img/{rest}");
+    }
+    if let Some(rest) = s.strip_prefix("http://image.tmdb.org/t/p/") {
+        return format!("/api/img/{rest}");
+    }
+    if s.starts_with('/') {
+        // Bare TMDB file path like `/abc123.jpg`
+        return format!("/api/img/w342{s}");
+    }
+    String::new()
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OnlineCard {
+    pub tmdb_id: i64,
+    pub kind: OnlineKind,
+    pub title: String,
+    pub title_ru: String,
+    pub year: Option<i32>,
+    pub poster: String,
+    pub backdrop: String,
+    pub rating: f32,
+    pub overview: String,
+}
+
+impl Default for OnlineKind {
+    fn default() -> Self {
+        Self::Movie
+    }
+}
+
+impl OnlineCard {
+    pub(crate) fn display_title(&self) -> &str {
+        if !self.title_ru.is_empty() {
+            &self.title_ru
+        } else {
+            &self.title
+        }
+    }
+
+    pub(crate) fn from_json(v: &Value, default_kind: Option<OnlineKind>) -> Option<Self> {
+        let tmdb_id = v.get("tmdb_id")?.as_i64()?;
+        let kind = v
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(OnlineKind::from_str)
+            .or(default_kind)
+            .unwrap_or(OnlineKind::Movie);
+        let title = v.get("title").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+        let title_ru = v
+            .get("title_ru")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if title.is_empty() && title_ru.is_empty() {
+            return None;
+        }
+        let year = v.get("year").and_then(|y| {
+            y.as_i64()
+                .map(|n| n as i32)
+                .or_else(|| y.as_str().and_then(|s| s.parse::<i32>().ok()))
+        });
+        let poster = normalize_img_path(v.get("poster").and_then(Value::as_str));
+        let backdrop = normalize_img_path(v.get("backdrop").and_then(Value::as_str));
+        let rating = v
+            .get("rating")
+            .or_else(|| v.get("vote_average"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        let overview = v
+            .get("overview")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        Some(Self {
+            tmdb_id,
+            kind,
+            title: if title.is_empty() { title_ru.clone() } else { title },
+            title_ru,
+            year,
+            poster,
+            backdrop,
+            rating,
+            overview,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OnlineShelf {
+    pub key: String,
+    pub title: String,
+    pub items: Vec<OnlineCard>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OnlineCredit {
+    pub name: String,
+    pub character: String,
+    pub profile: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OnlineDetails {
+    pub card: OnlineCard,
+    pub jellyfin_item_id: Option<String>,
+    pub in_watchlist: bool,
+    pub genres: Vec<String>,
+    pub tagline: String,
+    pub runtime: Option<i32>,
+    pub imdb_rating: Option<f32>,
+    pub tomato_rating: Option<i32>,
+    pub vote_average: f32,
+    pub status: String,
+    pub cast: Vec<OnlineCredit>,
+    pub recommendations: Vec<OnlineCard>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OnlineEpisode {
+    pub episode: i32,
+    pub title: String,
+    pub overview: String,
+    pub still: String,
+    pub air_date: String,
+    pub runtime: Option<i32>,
+    pub have: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OnlineSeason {
+    pub season: i32,
+    pub name: String,
+    pub episodes: Vec<OnlineEpisode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TvBadgeTone {
+    Ok,
+    Warn,
+    Danger,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OnlineRelease {
+    pub title: String,
+    pub indexer: String,
+    pub seeders: i64,
+    pub leechers: i64,
+    pub size: u64,
+    pub score: i64,
+    pub resolution: String,
+    pub source: String,
+    pub codec: String,
+    pub audio_codec: String,
+    pub hdr: Vec<String>,
+    pub ru_groups: Vec<String>,
+    pub matched_formats: Vec<String>,
+    pub is_banned: bool,
+    pub tv_compat_warnings: Vec<String>,
+    /// Exact JSON object returned by `POST /api/search/releases`, passed back verbatim to `/api/stream/prepare`.
+    pub raw: Value,
+}
+
+/// Starfish Load declaration derived from a release's attributes.
+#[derive(Clone, Debug)]
+pub(crate) struct PlaybackDecl {
+    pub vcodec: String,
+    pub acodec: String,
+    pub is_4k: bool,
+    pub dovi_profile: u8,
+    pub atmos: bool,
+}
+
+impl OnlineRelease {
+    pub(crate) fn from_json(v: &Value) -> Option<Self> {
+        let title = v.get("title")?.as_str()?.trim().to_owned();
+        if title.is_empty() {
+            return None;
+        }
+        let indexer = v.get("indexer").and_then(Value::as_str).unwrap_or("").to_owned();
+        let seeders = v.get("seeders").and_then(Value::as_i64).unwrap_or(0);
+        let leechers = v.get("leechers").and_then(Value::as_i64).unwrap_or(0);
+        let size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let score = v.get("score").and_then(Value::as_i64).unwrap_or(0);
+        let resolution = v
+            .get("resolution")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let source = v
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let codec = v.get("codec").and_then(Value::as_str).unwrap_or("").to_owned();
+        let audio_codec = v
+            .get("audioCodec")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let hdr = v
+            .get("hdr")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ru_groups = v
+            .get("ruGroups")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut matched_formats: Vec<String> = Vec::new();
+        if let Some(arr) = v.get("matched").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() && !matched_formats.iter().any(|x| x == trimmed) {
+                        matched_formats.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        let is_banned = v.get("isBanned").and_then(Value::as_bool).unwrap_or(false);
+        let tv_compat = v.get("tvCompat");
+        let tv_compat_warnings = tv_compat
+            .and_then(|c| c.get("warnings"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Some(Self {
+            title,
+            indexer,
+            seeders,
+            leechers,
+            size,
+            score,
+            resolution,
+            source,
+            codec,
+            audio_codec,
+            hdr,
+            ru_groups,
+            matched_formats,
+            is_banned,
+            tv_compat_warnings,
+            raw: v.clone(),
+        })
+    }
+
+    /// Derive Starfish Load codec declaration from `videolibarr` scoring metadata.
+    pub(crate) fn playback_decl(&self) -> PlaybackDecl {
+        let is_4k = self.resolution.eq_ignore_ascii_case("2160p")
+            || self.title.to_ascii_lowercase().contains("2160p")
+            || self.title.to_ascii_lowercase().contains("4k");
+        let vcodec = match self.codec.to_ascii_lowercase().as_str() {
+            "h265" | "hevc" | "x265" => "hevc",
+            "av1" => "av1",
+            "h264" | "avc" | "x264" => "h264",
+            _ if is_4k => "hevc",
+            _ => "h264",
+        }
+        .to_owned();
+        let audio_lc = self.audio_codec.to_ascii_lowercase();
+        let acodec = match audio_lc.as_str() {
+            "dd+" | "eac3" | "atmos" => "eac3",
+            "aac" => "aac",
+            "dts" | "dts-es" | "dts-hd-hra" | "dts-hdma" | "dts-x" => "dts",
+            // TrueHD/FLAC/LPCM/DD/unknown → AC-3 (native-jelly converts lossless audio to AC-3 on-device).
+            _ => "ac3",
+        }
+        .to_owned();
+        let has_dv = self.hdr.iter().any(|h| h.eq_ignore_ascii_case("dolby-vision"));
+        let dovi_profile = if !has_dv {
+            0
+        } else if vcodec == "av1" {
+            10
+        } else if is_dv_profile_5(&self.title) {
+            5
+        } else {
+            // Both Profile 8.1 and UHD Blu-Ray Profile 7 declare `DolbyHdrInfo profileId=8`:
+            // `ff::demux` inspects the actual container `dovi_conf` and automatically engages
+            // on-device `P7 -> P8.1` RPU conversion (dropping EL) when the file is Profile 7.
+            8
+        };
+        let atmos = audio_lc == "atmos";
+        PlaybackDecl {
+            vcodec,
+            acodec,
+            is_4k,
+            dovi_profile,
+            atmos,
+        }
+    }
+
+    fn short_source(&self) -> Option<&'static str> {
+        match self.source.to_ascii_lowercase().as_str() {
+            "remux" => Some("BDRemux"),
+            "webdl" | "web-dl" => Some("WEB-DL"),
+            "webrip" | "web-rip" => Some("WEBRip"),
+            "bluray" | "bdrip" => Some("BDRip"),
+            "hdtv" => Some("HDTV"),
+            "dvd" | "dvdrip" => Some("DVD"),
+            _ => {
+                let lc = self.title.to_ascii_lowercase();
+                if lc.contains("remux") {
+                    Some("BDRemux")
+                } else if lc.contains("web-dl") || lc.contains("webdl") {
+                    Some("WEB-DL")
+                } else if lc.contains("bdrip") || lc.contains("blu-ray") || lc.contains("bluray") {
+                    Some("BDRip")
+                } else if lc.contains("webrip") {
+                    Some("WEBRip")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn short_hdr(&self) -> String {
+        let mut tags: Vec<&str> = Vec::new();
+        for h in &self.hdr {
+            let tag = match h.to_ascii_lowercase().as_str() {
+                "dolby-vision" | "dv" => "DV",
+                "hdr10+" | "hdr10plus" => "HDR10+",
+                "hdr10" => "HDR10",
+                "hdr" => "HDR",
+                "hlg" => "HLG",
+                _ => continue,
+            };
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        if tags.contains(&"HDR10+") {
+            tags.retain(|t| *t != "HDR10" && *t != "HDR");
+        } else if tags.contains(&"HDR10") {
+            tags.retain(|t| *t != "HDR");
+        }
+        tags.join("/")
+    }
+
+    fn fmt_size_short(&self) -> Option<String> {
+        if self.size == 0 {
+            return None;
+        }
+        let gb = (self.size as f64) / (1024.0 * 1024.0 * 1024.0);
+        if gb >= 1.0 {
+            Some(format!("{gb:.1} GB"))
+        } else {
+            let mb = (self.size as f64) / (1024.0 * 1024.0);
+            Some(format!("{mb:.0} MB"))
+        }
+    }
+
+    /// True when the release carries a warning that still applies on `native-jelly`
+    /// (Profile 7 MKV is converted to Profile 8.1 on-device by `ff::demux`, so it is not a blocker).
+    pub(crate) fn has_blocking_tv_warn(&self) -> bool {
+        self.tv_compat_warnings.iter().any(|w| w != "dv_mkv_p7")
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.seeders > 0
+    }
+
+    pub(crate) fn is_4k(&self) -> bool {
+        self.resolution.eq_ignore_ascii_case("2160p")
+            || self.title.to_ascii_lowercase().contains("2160p")
+            || self.title.to_ascii_lowercase().contains("4k")
+    }
+
+    pub(crate) fn is_1080p(&self) -> bool {
+        !self.is_4k()
+            && (self.resolution.eq_ignore_ascii_case("1080p")
+                || self.title.to_ascii_lowercase().contains("1080p"))
+    }
+
+    pub(crate) fn has_hdr(&self) -> bool {
+        !self.short_hdr().is_empty()
+    }
+
+    pub(crate) fn quality_badge(&self) -> Option<&'static str> {
+        if self.is_4k() {
+            Some("4K")
+        } else if self.is_1080p() {
+            Some("1080p")
+        } else if self.resolution.eq_ignore_ascii_case("720p") {
+            Some("720p")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn source_badge(&self) -> Option<&'static str> {
+        self.short_source()
+    }
+
+    pub(crate) fn hdr_badge(&self) -> String {
+        self.short_hdr()
+    }
+
+    pub(crate) fn size_label(&self) -> String {
+        self.fmt_size_short().unwrap_or_default()
+    }
+
+    pub(crate) fn codec_summary(&self) -> String {
+        let v = match self.codec.to_ascii_lowercase().as_str() {
+            "h265" | "hevc" | "x265" => "HEVC",
+            "h264" | "avc" | "x264" => "H.264",
+            "av1" => "AV1",
+            _ => "",
+        };
+        let a = match self.audio_codec.to_ascii_lowercase().as_str() {
+            "atmos" => "Atmos",
+            "truehd" => "TrueHD",
+            "eac3" | "dd+" => "E-AC-3",
+            "ac3" | "dd" => "AC-3",
+            "dts" => "DTS",
+            "dts-hdma" | "dts-hd-hra" => "DTS-HD",
+            "dts-x" => "DTS:X",
+            "aac" => "AAC",
+            "flac" => "FLAC",
+            _ => "",
+        };
+        match (v.is_empty(), a.is_empty()) {
+            (false, false) => format!("{v} · {a}"),
+            (false, true) => v.to_owned(),
+            (true, false) => a.to_owned(),
+            (true, true) => String::new(),
+        }
+    }
+
+    pub(crate) fn voices_line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let dub_tag = rutor_dub_tag(&self.title);
+        if !self.ru_groups.is_empty() {
+            if let Some(tag) = dub_tag {
+                parts.push(tag.to_owned());
+            }
+            let voices: Vec<&str> = self.ru_groups.iter().take(4).map(String::as_str).collect();
+            parts.push(voices.join(", "));
+            return parts.join(" · ");
+        }
+        // When no studio names were extracted, expand RuTor dub markers (| D, | P, | M, | L, | A)
+        // and show the informative bracket/pipe tail rather than cryptic single letters.
+        if let Some(idx) = self.title.find('[') {
+            return self.title[idx..].chars().take(74).collect();
+        }
+        if let Some(idx) = self.title.find('|') {
+            let mut tokens: Vec<String> = Vec::new();
+            for seg in self.title[idx + 1..].split('|') {
+                let s = seg.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let mapped = match s.to_ascii_uppercase().as_str() {
+                    "D" | "DUB" => "Дубляж",
+                    "P" | "MVO" => "Проф. озвучка",
+                    "M" => "Многоголосая",
+                    "L" | "AVO" => "Любительская",
+                    "A" => "Авторская",
+                    "SUB" | "SUBS" => "Субтитры",
+                    _ => s,
+                };
+                if !tokens.iter().any(|t| t == mapped) {
+                    tokens.push(mapped.to_owned());
+                }
+            }
+            if !tokens.is_empty() {
+                return tokens.join(" · ").chars().take(74).collect();
+            }
+        }
+        if let Some(tag) = dub_tag {
+            return tag.to_owned();
+        }
+        self.title.chars().take(74).collect()
+    }
+
+    pub(crate) fn tv_badge(&self) -> (&'static str, TvBadgeTone) {
+        if self.tv_compat_warnings.iter().any(|w| w == "avi_container") {
+            return ("AVI!", TvBadgeTone::Danger);
+        }
+        if self.tv_compat_warnings.iter().any(|w| w == "dts") {
+            return ("DTS→AC3", TvBadgeTone::Warn);
+        }
+        if self.tv_compat_warnings.iter().any(|w| w == "dv_mkv_p7") {
+            return ("DV P7→8.1", TvBadgeTone::Ok);
+        }
+        let decl = self.playback_decl();
+        if decl.dovi_profile > 0 {
+            return ("DV OK", TvBadgeTone::Ok);
+        }
+        ("TV OK", TvBadgeTone::Ok)
+    }
+
+    pub(crate) fn compact_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(q) = self.quality_badge() {
+            parts.push(q.to_owned());
+        }
+        if let Some(s) = self.source_badge() {
+            parts.push(s.to_owned());
+        }
+        let hdr = self.hdr_badge();
+        if !hdr.is_empty() {
+            parts.push(hdr);
+        }
+        let sz = self.size_label();
+        if !sz.is_empty() {
+            parts.push(sz);
+        }
+        parts.push(format!("▲ {}", self.seeders));
+        if !self.ru_groups.is_empty() {
+            let v: Vec<&str> = self.ru_groups.iter().take(2).map(String::as_str).collect();
+            parts.push(v.join(", "));
+        }
+        if self.score != 0 {
+            parts.push(format!("{:+}", self.score));
+        }
+        parts.join(" · ")
+    }
+
+    /// Compact primary row title readable from 3 m on a TV without getting clipped by a repeated movie name.
+    #[cfg(test)]
+    pub(crate) fn row_title(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.has_blocking_tv_warn() {
+            parts.push("[TV!]".into());
+        }
+        if !self.resolution.is_empty() && self.resolution != "unknown" {
+            parts.push(self.resolution.to_ascii_lowercase());
+        }
+        if let Some(src) = self.short_source() {
+            parts.push(src.into());
+        }
+        let hdr = self.short_hdr();
+        if !hdr.is_empty() {
+            parts.push(hdr);
+        }
+        if let Some(sz) = self.fmt_size_short() {
+            parts.push(sz);
+        }
+        parts.push(format!("S:{}", self.seeders));
+        if parts.len() <= 1 {
+            return self.title.clone();
+        }
+        parts.join(" · ")
+    }
+
+    /// Human-readable LG TV compatibility notes for the left-hand inspector copy.
+    pub(crate) fn tv_warning_summary(&self) -> Option<String> {
+        if self.tv_compat_warnings.is_empty() {
+            return None;
+        }
+        let msgs: Vec<&str> = self
+            .tv_compat_warnings
+            .iter()
+            .map(|w| match w.as_str() {
+                "dv_mkv_p7" => "DV P7 MKV (автоконвертация в DV 8.1 на ТВ)",
+                "dts" => "DTS (на ТВ без ресивера — автоконвертация в AC-3)",
+                "avi_container" => "контейнер AVI (устаревший формат)",
+                other => other,
+            })
+            .collect();
+        let prefix = if self.has_blocking_tv_warn() {
+            "TV!: "
+        } else {
+            "LG TV: "
+        };
+        Some(format!("{prefix}{}", msgs.join("; ")))
+    }
+}
+
+/// Recognize standard RuTor single-letter audio type markers (`| D`, `| P`, `| M`, `| L`, `| A`).
+fn rutor_dub_tag(title: &str) -> Option<&'static str> {
+    for seg in title.split('|').skip(1) {
+        match seg.trim().to_ascii_uppercase().as_str() {
+            "D" | "DUB" => return Some("Дубляж"),
+            "P" | "MVO" => return Some("Проф. озвучка"),
+            "M" => return Some("Многоголосая"),
+            "L" => return Some("Любительская"),
+            "A" => return Some("Авторская"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Detect explicit Dolby Vision Profile 5 markers (`P5`, `Profile 5`, `Profile5`, `DV5`) in a release title.
+fn is_dv_profile_5(title: &str) -> bool {
+    let lc = title.to_ascii_lowercase();
+    let bytes = lc.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric();
+    for pat in ["profile 5", "profile5", "profile.5", "dv5", "p5"] {
+        let mut start = 0;
+        while let Some(pos) = lc[start..].find(pat) {
+            let abs = start + pos;
+            let end = abs + pat.len();
+            let left_ok = abs == 0 || !is_word(bytes[abs - 1]);
+            let right_ok = end == bytes.len() || !is_word(bytes[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StreamFile {
+    pub id: i32,
+    pub name: String,
+    pub size: u64,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub stream_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedStream {
+    pub recommended_file_id: Option<i32>,
+    pub files: Vec<StreamFile>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StreamStatus {
+    pub configured: bool,
+    pub public_url: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rel(title: &str, codec: &str, hdr: &[&str], warnings: &[&str]) -> OnlineRelease {
+        OnlineRelease::from_json(&json!({
+            "title": title,
+            "indexer": "RuTor",
+            "seeders": 42,
+            "size": 25_000_000_000u64,
+            "score": 600,
+            "resolution": "2160p",
+            "source": "remux",
+            "codec": codec,
+            "audioCodec": "eac3",
+            "hdr": hdr,
+            "tvCompat": {
+                "level": if warnings.is_empty() { "ok" } else { "warn" },
+                "warnings": warnings,
+            }
+        }))
+        .expect("valid release")
+    }
+
+    #[test]
+    fn playback_decl_maps_dv_profiles_for_native_tv_decoding() {
+        // Profile 7 BDRemux declares profile 8 so Starfish enables DV and ff::demux auto-converts P7 -> P8.1.
+        let p7 = rel("Movie (2026) UHD BDRemux 2160p Dolby Vision Profile 7", "hevc", &["dolby-vision", "hdr10"], &["dv_mkv_p7"]);
+        assert_eq!(p7.playback_decl().dovi_profile, 8);
+        assert!(!p7.row_title().starts_with("[TV!]"));
+
+        // Profile 8 WEB-DL declares profile 8.
+        let p8 = rel("Movie (2026) WEB-DL 2160p DV P8 HDR10+", "hevc", &["dolby-vision", "hdr10+", "hdr10"], &[]);
+        assert_eq!(p8.playback_decl().dovi_profile, 8);
+        assert!(p8.row_title().contains("DV/HDR10+"));
+        assert!(!p8.row_title().contains("HDR10+/HDR10"));
+
+        // Profile 5 WEB-DL (no HDR10 base) declares profile 5.
+        let p5 = rel("Movie (2026) WEB-DL 2160p Dolby Vision Profile 5", "hevc", &["dolby-vision"], &[]);
+        assert_eq!(p5.playback_decl().dovi_profile, 5);
+
+        // AV1 DV declares profile 10.
+        let p10 = rel("Movie (2026) WEB-DL 2160p AV1 DV", "av1", &["dolby-vision"], &[]);
+        assert_eq!(p10.playback_decl().dovi_profile, 10);
+
+        // Non-DV HDR10 declares profile 0.
+        let hdr = rel("Movie (2026) WEB-DL 2160p HDR10", "hevc", &["hdr10"], &["dts"]);
+        assert_eq!(hdr.playback_decl().dovi_profile, 0);
+        assert!(hdr.row_title().starts_with("[TV!]"));
+        assert_eq!(hdr.tv_badge(), ("DTS→AC3", TvBadgeTone::Warn));
+
+        // RuTor pipe marker `| D` expands cleanly to "Дубляж" instead of bare "D".
+        let dub = rel("Фильм (2026) WEB-DL 1080p | D", "h264", &[], &[]);
+        assert_eq!(dub.voices_line(), "Дубляж");
+        assert_eq!(dub.tv_badge(), ("TV OK", TvBadgeTone::Ok));
+    }
+}

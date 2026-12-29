@@ -18,5 +18,6 @@ pub(crate) use config::{
 };
 pub(crate) use models::{
     OnlineCard, OnlineCredit, OnlineDetails, OnlineEpisode, OnlineKind, OnlineRelease,
-    OnlineSeason, OnlineShelf, PlaybackDecl, PreparedStream, StreamStatus, TvBadgeTone,
+    OnlineSeason, OnlineShelf, OnlineSource, PlaybackDecl, PreparedStream, StreamStatus,
+    TvBadgeTone,
 };

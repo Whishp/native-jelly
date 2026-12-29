@@ -142,14 +142,26 @@ pub(crate) fn status(cfg_override: Option<&OnlineConfig>) -> Result<StreamStatus
     })
 }
 
-/// Fetch the main Online tab shelves (Lampa-style TMDB rows).
-pub(crate) fn home_shelves() -> Result<Vec<OnlineShelf>, ApiError> {
-    let specs: &[(&str, &str, &str, Option<OnlineKind>)] = &[
+/// Fetch the main Online tab shelves (Lampa-style TMDB or CUB / cub.red rows).
+pub(crate) fn home_shelves(source: OnlineSource) -> Result<Vec<OnlineShelf>, ApiError> {
+    let tmdb_specs: &[(&str, &str, &str, Option<OnlineKind>)] = &[
         ("trending", "В тренде", "/api/catalog/section/trending?kind=all&period=week", None),
         ("now_playing", "Сейчас в кино", "/api/catalog/section/now_playing?kind=movie", Some(OnlineKind::Movie)),
         ("popular_movies", "Популярные фильмы", "/api/catalog/section/popular_movies?kind=movie", Some(OnlineKind::Movie)),
         ("popular_series", "Популярные сериалы", "/api/catalog/section/popular_series?kind=series", Some(OnlineKind::Series)),
     ];
+    let cub_specs: &[(&str, &str, &str, Option<OnlineKind>)] = &[
+        ("cub_now", "Сейчас смотрят (CUB)", "/api/catalog/cub/section/now_playing", None),
+        ("cub_latest", "Новинки (CUB)", "/api/catalog/cub/section/latest", None),
+        ("cub_fire", "Популярное · Огонь (CUB)", "/api/catalog/cub/section/fire", Some(OnlineKind::Movie)),
+        ("cub_uhd", "В 4K качестве (CUB)", "/api/catalog/cub/section/uhd", Some(OnlineKind::Movie)),
+        ("cub_top_movies", "Топ 100 фильмов (CUB)", "/api/catalog/cub/section/top_movies", Some(OnlineKind::Movie)),
+        ("cub_top_tv", "Топ 100 сериалов (CUB)", "/api/catalog/cub/section/top_tv", Some(OnlineKind::Series)),
+    ];
+    let specs = match source {
+        OnlineSource::Tmdb => tmdb_specs,
+        OnlineSource::Cub => cub_specs,
+    };
     let mut shelves = Vec::new();
     let mut last_err: Option<ApiError> = None;
     for &(key, title, path, default_kind) in specs {

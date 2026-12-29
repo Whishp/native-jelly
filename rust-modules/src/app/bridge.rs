@@ -1577,9 +1577,9 @@ impl Bridge {
             AppFx::Online(cmd) => {
                 use crate::screens::registry::OnlineCmd;
                 match cmd {
-                    OnlineCmd::LoadShelves { reply } => {
+                    OnlineCmd::LoadShelves { source, reply } => {
                         nj_base::task::spawn_small("online-shelves", move || {
-                            let _ = reply.send(crate::online::home_shelves());
+                            let _ = reply.send(crate::online::home_shelves(source));
                             nj_machine::idle::invalidate();
                         });
                     }

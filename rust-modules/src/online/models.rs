@@ -2,6 +2,30 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum OnlineSource {
+    #[default]
+    Tmdb,
+    Cub,
+}
+
+impl OnlineSource {
+    pub(crate) fn toggle(self) -> Self {
+        match self {
+            Self::Tmdb => Self::Cub,
+            Self::Cub => Self::Tmdb,
+        }
+    }
+
+    pub(crate) fn button_label(self) -> &'static str {
+        match self {
+            Self::Tmdb => "Каталог: TMDB",
+            Self::Cub => "Каталог: CUB",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum OnlineKind {

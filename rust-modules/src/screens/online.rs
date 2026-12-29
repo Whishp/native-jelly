@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::ffi::CString;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use crate::online::{ApiError, OnlineCard, OnlineKind, OnlineShelf};
+use crate::online::{ApiError, OnlineCard, OnlineKind, OnlineShelf, OnlineSource};
 use crate::screens::registry::{
     AppFx, AppLike, ContentReq, HomeTab, OnlineCmd, OnlineDetailArg,
 };
@@ -38,6 +38,7 @@ const CONTENT_TOP: f32 = BAR_TOP + BAR_H + space::LG;
 const HEAD_TO_ROW: f32 = 60.0;
 
 const SEARCH_BTN: u32 = 10;
+const SOURCE_BTN: u32 = 14;
 const REFRESH_BTN: u32 = 11;
 const SETTINGS_BTN: u32 = 12;
 const CLEAR_SEARCH_BTN: u32 = 13;
@@ -131,6 +132,7 @@ pub(crate) struct OnlineScreen {
     entry: EntryId,
     instance: InstanceId,
     configured: bool,
+    source: OnlineSource,
     last_url: String,
     shelves_rx: Option<Receiver<Result<Vec<OnlineShelf>, ApiError>>>,
     search_rx: Option<Receiver<Result<Vec<OnlineCard>, ApiError>>>,
@@ -155,6 +157,7 @@ impl OnlineScreen {
             entry,
             instance,
             configured: cfg.is_configured(),
+            source: OnlineSource::Tmdb,
             last_url: cfg.normalized_url(),
             shelves_rx: None,
             search_rx: None,
@@ -205,7 +208,8 @@ impl OnlineScreen {
         let (reply, rx) = mpsc::channel();
         self.shelves_rx = Some(rx);
         self.failed = None;
-        fx.push(Fx::App(AppFx::Online(OnlineCmd::LoadShelves { reply })));
+        let source = self.source;
+        fx.push(Fx::App(AppFx::Online(OnlineCmd::LoadShelves { source, reply })));
     }
 
     fn request_search<H: AppLike>(&mut self, query: String, fx: &mut Effects<'_, H>) {
@@ -365,6 +369,7 @@ impl OnlineScreen {
         };
         let mut out = vec![
             (SEARCH_BTN, search_label),
+            (SOURCE_BTN, self.source.button_label().into()),
             (REFRESH_BTN, "Обновить".into()),
             (SETTINGS_BTN, "Настройки Videolibarr".into()),
         ];
@@ -463,6 +468,17 @@ impl OnlineScreen {
         }
         match elem {
             SEARCH_BTN => self.open_search(fx),
+            SOURCE_BTN => {
+                self.source = self.source.toggle();
+                self.search_query.clear();
+                self.search_results = None;
+                self.shelves_rx = None;
+                self.landed = false;
+                self.base_shelves.clear();
+                self.rebuild_rows();
+                self.request_shelves(fx);
+                fx.invalidate(Provenance::Input);
+            }
             REFRESH_BTN => {
                 self.shelves_rx = None;
                 self.request_shelves(fx);
@@ -740,7 +756,7 @@ impl<H: AppLike> Focusable<H> for OnlineScreen {
     }
 
     fn group_of(&self, key: &u32, _: &Cx<'_, H>) -> Option<GroupId> {
-        if matches!(*key, SEARCH_BTN | REFRESH_BTN | SETTINGS_BTN | CLEAR_SEARCH_BTN) {
+        if matches!(*key, SEARCH_BTN | SOURCE_BTN | REFRESH_BTN | SETTINGS_BTN | CLEAR_SEARCH_BTN) {
             return self.configured.then_some(BAR_GROUP);
         }
         if *key == ACTION_BTN_OVERLAY {
@@ -774,7 +790,7 @@ impl<H: AppLike> Focusable<H> for OnlineScreen {
     }
 
     fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
-        if matches!(*key, SEARCH_BTN | REFRESH_BTN | SETTINGS_BTN | CLEAR_SEARCH_BTN) {
+        if matches!(*key, SEARCH_BTN | SOURCE_BTN | REFRESH_BTN | SETTINGS_BTN | CLEAR_SEARCH_BTN) {
             let btns = self.bar_rects(cx.measure);
             let (idx, (_, _, rect)) = btns.iter().enumerate().find(|(_, (e, _, _))| e == key)?;
             return Some(Placed {
@@ -817,7 +833,7 @@ impl<H: AppLike> Focusable<H> for OnlineScreen {
             if self.configured
                 && matches!(
                     want.elem,
-                    SEARCH_BTN | REFRESH_BTN | SETTINGS_BTN | CLEAR_SEARCH_BTN
+                    SEARCH_BTN | SOURCE_BTN | REFRESH_BTN | SETTINGS_BTN | CLEAR_SEARCH_BTN
                 )
             {
                 return want;

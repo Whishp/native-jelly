@@ -189,6 +189,7 @@ pub(crate) enum AppFx {
 /// Asynchronous commands for the Videolibarr online catalog & TorrServer streaming flow.
 pub(crate) enum OnlineCmd {
     LoadShelves {
+        source: crate::online::OnlineSource,
         reply: std::sync::mpsc::Sender<Result<Vec<crate::online::OnlineShelf>, crate::online::ApiError>>,
     },
     Search {

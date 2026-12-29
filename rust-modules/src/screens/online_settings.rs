@@ -117,7 +117,7 @@ fn build_form(state: &State) -> Form<RowId, RowId, SettingsPage> {
     let url_detail = match (state.editing, &state.draft) {
         (Some(EditField::Url), Some(buf)) => caret_text(buf),
         _ if !state.url.is_empty() => state.url.clone(),
-        _ => "Нажмите OK, чтобы ввести адрес (например http://192.168.1.10:8092)".into(),
+        _ => "Нажмите OK, чтобы ввести адрес сервера (например http://videolibarr.local:8092)".into(),
     };
     let key_detail = match (state.editing, &state.draft) {
         (Some(EditField::ApiKey), Some(buf)) => caret_text(buf),

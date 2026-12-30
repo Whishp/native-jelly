@@ -105,6 +105,7 @@ impl Initial {
             seen_facts: self.seen_facts,
             hub_gen: self.generation,
             last_sections_gen: self.sections_generation,
+            last_online_prog_gen: 0,
             catalog_gen: self.catalog_generation,
         };
         let adapter = super::PmsAdapter {

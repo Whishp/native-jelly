@@ -394,8 +394,8 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
 }
 
 impl SearchScreen {
-    fn kinds(&self) -> ([Kind; 5], usize) {
-        let mut kinds = [Kind::Movie; 5];
+    fn kinds(&self) -> ([Kind; crate::search::KINDS.len()], usize) {
+        let mut kinds = [Kind::Movie; crate::search::KINDS.len()];
         for (i, row) in self.rows.iter().enumerate() { kinds[i] = row.kind; }
         (kinds, self.rows.len())
     }
@@ -452,7 +452,7 @@ impl SearchScreen {
             Some(elem) => self.rows.iter().enumerate().find_map(|(row, model)|
                 model.elems.iter().position(|key| *key == elem).map(|col| (row, col)))
                 .map(|(row, col)| {
-                    let card = matches!(self.rows[row].kind, Kind::Movie | Kind::Show | Kind::Episode);
+                    let card = matches!(self.rows[row].kind, Kind::Movie | Kind::Show | Kind::Episode | Kind::OnlineMovie | Kind::OnlineShow);
                     ("Results", row as i64, col as i64, -1, card)
                 }).unwrap_or(("Field", -1, -1, -1, false)),
             None => ("Field", -1, -1, -1, false),
@@ -585,7 +585,7 @@ impl<H: SearchLike> Focusable<H> for SearchScreen {
             out.push(group(RETRY_GROUP, GroupKind::Row { wrap: false }, 1, extent, ElemKind::Bare, Seat::First));
         }
         for (i, row) in self.rows.iter().enumerate() {
-            let elem = if matches!(row.kind, Kind::Movie | Kind::Show | Kind::Episode) { ElemKind::Card } else { ElemKind::Bare };
+            let elem = if matches!(row.kind, Kind::Movie | Kind::Show | Kind::Episode | Kind::OnlineMovie | Kind::OnlineShow) { ElemKind::Card } else { ElemKind::Bare };
             out.push(group(row.group, GroupKind::Row { wrap: false }, row.elems.len(), self.row_rect(i, 0, At::SpringTarget), elem, Seat::Projected));
         }
     }

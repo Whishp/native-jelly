@@ -707,6 +707,28 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
         // When the popover was over the DETAIL page, that page is re-read too — its exact address
         // and the episode ride together, so a landing after navigation cannot refresh another page.
         ref a @ (Action::MarkWatched(ref rk) | Action::MarkUnwatched(ref rk)) => {
+            if crate::online::is_online_server(sid) {
+                let watched = matches!(a, Action::MarkWatched(_));
+                if !watched {
+                    crate::online::progress::remove(rk);
+                } else if let Some(mut entry) = crate::online::progress::get(rk) {
+                    entry.watched = true;
+                    entry.position_ms = 0;
+                    crate::online::progress::record(entry);
+                } else if let Some((kind, tmdb_id)) = crate::online::parse_rk(rk) {
+                    let entry = crate::online::OnlineProgressEntry {
+                        key: rk.clone(),
+                        kind,
+                        tmdb_id,
+                        title: item.as_ref().map(|m| m.title.clone()).unwrap_or_default(),
+                        watched: true,
+                        updated_at: crate::online::progress::now_unix_secs(),
+                        ..Default::default()
+                    };
+                    crate::online::progress::record(entry);
+                }
+                return;
+            }
             // Unreachable by construction — this arm matches exactly the two variants
             // `watch_write` answers for — and a `return` rather than an `expect` because a
             // panic here unwinds out of the SDL loop and kills the app. If a third write row
@@ -737,6 +759,10 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
             });
         }
         Action::RemoveFromDeck(rk) => {
+            if crate::online::is_online_server(sid) {
+                crate::online::progress::remove(&rk);
+                return;
+            }
             // A HIDE, not a reset: the server keeps the item's `viewOffset`, so the card leaves
             // the shelf while the resume point survives and playing it again picks up where it
             // left off. That is why this is NOT `unscrobble`, which would throw the position
@@ -758,6 +784,73 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
             });
         }
         Action::PlayFromStart(rk) => {
+            if crate::online::is_online_server(sid) {
+                if let Some(prog) = crate::online::progress::get(&rk).filter(|p| !p.stream_url.is_empty()) {
+                    let decl = serde_json::from_str::<serde_json::Value>(&prog.release_json)
+                        .ok()
+                        .and_then(|v| crate::online::OnlineRelease::from_json(&v))
+                        .map(|r| r.playback_decl())
+                        .unwrap_or(crate::online::PlaybackDecl {
+                            vcodec: "hevc".into(),
+                            acodec: "aac".into(),
+                            is_4k: false,
+                            dovi_profile: 0,
+                            atmos: false,
+                        });
+                    let title = prog.display_title().to_owned();
+                    let ctx = match (prog.season, prog.episode) {
+                        (Some(s), Some(e)) => format!("S{s:02}E{e:02}"),
+                        _ => prog.release_title.clone(),
+                    };
+                    let meta = crate::online::OnlinePlayMeta {
+                        key: prog.key,
+                        kind: prog.kind,
+                        tmdb_id: prog.tmdb_id,
+                        title: prog.title,
+                        title_ru: prog.title_ru,
+                        year: prog.year,
+                        poster: prog.poster,
+                        backdrop: prog.backdrop,
+                        season: prog.season,
+                        episode: prog.episode,
+                        episode_title: prog.episode_title,
+                        still: prog.still,
+                        resume_ms: 0,
+                        torrent_hash: prog.torrent_hash,
+                        file_id: prog.file_id,
+                        stream_url: prog.stream_url.clone(),
+                        release_title: prog.release_title,
+                        release_json: prog.release_json,
+                    };
+                    let mounted = super::bridge::player(pages).is_some();
+                    if super::content::clear_engine_for_play(ps, pa, mounted)
+                        && crate::route::request_play_direct(
+                            ps,
+                            bridge.metadata_mut(),
+                            &title,
+                            &ctx,
+                            &prog.stream_url,
+                            &decl,
+                            meta,
+                        )
+                    {
+                        super::playback::start_playback_with(
+                            ps,
+                            pa,
+                            0,
+                            Origin::Here,
+                            HUD_LINGER_MS,
+                            None,
+                            pages,
+                            bridge,
+                            playback.0,
+                        );
+                        return;
+                    }
+                }
+                super::bridge::open_detail(pages, bridge, sid, &rk, None, None);
+                return;
+            }
             // On the detail page the target is an episode of the LOADED SEASON, which the hub
             // catalog usually doesn't hold at all (only the one Continue Watching is showing
             // ever does) — so it plays through the page's own episode path, the same one OK

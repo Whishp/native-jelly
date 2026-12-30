@@ -224,7 +224,7 @@ fn drain_shuffle(app: &mut App) {
 /// Does `request` start or open something else, so a Shuffle still being drawn must not play
 /// over it when it lands?
 fn supersedes_pending_shuffle(request: &ContentReq) -> bool {
-    matches!(request, ContentReq::Play { .. } | ContentReq::Push(_) | ContentReq::Present(_))
+    matches!(request, ContentReq::Play { .. } | ContentReq::PlayOnline { .. } | ContentReq::Push(_) | ContentReq::Present(_))
 }
 
 fn halt_preview(app: &mut App) {
@@ -748,7 +748,7 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
         match request {
             ContentReq::MainTab(tab) => {
                 if matches!(app.route(), AppArg::Playlists { item: None, .. } | AppArg::LiveTv { .. }
-                    | AppArg::Favourites { .. })
+                    | AppArg::Favourites { .. } | AppArg::Online)
                     && app.bridge.search_tab_available(tab) {
                     bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, Some(HomeTab::Home), Some(ret));
                 }
@@ -778,6 +778,8 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::LiveTv), Some(ret)),
             ContentReq::Back if matches!(app.route(), AppArg::Favourites { .. }) =>
                 bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::Favourites), Some(ret)),
+            ContentReq::Back if matches!(app.route(), AppArg::Online) =>
+                bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::Online), Some(ret)),
             ContentReq::Back if app.pages.nav.pending_surface().is_some() =>
                 app.pages.request_with_return(source, NavOp::Dismiss(app.pages.nav.pending_surface().unwrap()), ret),
             // The chrome question (`Nav::Back { bar }`) is not asked here any more: the container
@@ -909,6 +911,39 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 bridge::open_item_menu(&mut app.pages, *arg);
                 app.input.press.cancel();
                 app.ok_armed = false;
+            }
+            ContentReq::OpenVideolibarrSettings => {
+                halt_preview(app);
+                bridge::open_settings_at(&mut app.pages, crate::screens::family::SettingsPage::Videolibarr);
+            }
+            ContentReq::PlayOnline { title, ctx, url, decl, meta } => {
+                let resume_ns = meta.resume_ms.max(0).saturating_mul(1_000_000);
+                let mounted = bridge::player(&app.pages).is_some();
+                HELD_FEATURE.with(|slot| *slot.borrow_mut() = None);
+                if !clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted) {
+                    continue;
+                }
+                if !crate::route::request_play_direct(
+                    &mut app.player.session,
+                    app.bridge.metadata_mut(),
+                    &title,
+                    &ctx,
+                    &url,
+                    &decl,
+                    meta,
+                ) {
+                    continue;
+                }
+                start_playback(
+                    &mut app.player.session,
+                    &mut app.adapters.player,
+                    resume_ns,
+                    super::playback::Origin::Here,
+                    page_play_hud_ms(),
+                    Some(ret),
+                    &mut app.pages,
+                    &mut app.bridge,
+                );
             }
         }
     }
@@ -1570,13 +1605,88 @@ fn home_menu_from_deck(ret: &ReturnState<u32, PageMemory>) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn activate_home_item(app: &mut App, source: MachineId, entry: EntryId,
     sid: crate::catalog::ServerId, rk: &str, resume_ns: Option<i64>, ret: ReturnState<u32, PageMemory>, now: u32) {
+    let _ = (source, entry);
+    if crate::online::is_online_server(sid) {
+        if let Some(resume_ns) = resume_ns {
+            if let Some(prog) = crate::online::progress::get(rk).filter(|p| !p.stream_url.is_empty()) {
+                let decl = serde_json::from_str::<serde_json::Value>(&prog.release_json)
+                    .ok()
+                    .and_then(|v| crate::online::OnlineRelease::from_json(&v))
+                    .map(|r| r.playback_decl())
+                    .unwrap_or(crate::online::PlaybackDecl {
+                        vcodec: "hevc".into(),
+                        acodec: "aac".into(),
+                        is_4k: false,
+                        dovi_profile: 0,
+                        atmos: false,
+                    });
+                let title = prog.display_title().to_owned();
+                let ctx = match (prog.season, prog.episode) {
+                    (Some(s), Some(e)) => {
+                        if !prog.episode_title.is_empty() {
+                            format!("S{s:02}E{e:02} \u{b7} {}", prog.episode_title)
+                        } else {
+                            format!("S{s:02}E{e:02}")
+                        }
+                    }
+                    _ => prog.release_title.clone(),
+                };
+                let resume_ms = if resume_ns > 0 { resume_ns / 1_000_000 } else { prog.position_ms };
+                let meta = crate::online::OnlinePlayMeta {
+                    key: prog.key,
+                    kind: prog.kind,
+                    tmdb_id: prog.tmdb_id,
+                    title: prog.title,
+                    title_ru: prog.title_ru,
+                    year: prog.year,
+                    poster: prog.poster,
+                    backdrop: prog.backdrop,
+                    season: prog.season,
+                    episode: prog.episode,
+                    episode_title: prog.episode_title,
+                    still: prog.still,
+                    resume_ms,
+                    torrent_hash: prog.torrent_hash,
+                    file_id: prog.file_id,
+                    stream_url: prog.stream_url.clone(),
+                    release_title: prog.release_title,
+                    release_json: prog.release_json,
+                };
+                let mounted = bridge::player(&app.pages).is_some();
+                if clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted)
+                    && crate::route::request_play_direct(
+                        &mut app.player.session,
+                        app.bridge.metadata_mut(),
+                        &title,
+                        &ctx,
+                        &prog.stream_url,
+                        &decl,
+                        meta,
+                    )
+                {
+                    start_playback(
+                        &mut app.player.session,
+                        &mut app.adapters.player,
+                        resume_ms.max(0).saturating_mul(1_000_000),
+                        super::playback::Origin::Here,
+                        HUD_LINGER_MS,
+                        Some(ret),
+                        &mut app.pages,
+                        &mut app.bridge,
+                    );
+                    return;
+                }
+            }
+        }
+        bridge::open_detail(&mut app.pages, &mut app.bridge, sid, rk, None, Some(ret));
+        return;
+    }
     let snapshot = app.bridge.hubs_snapshot();
     let Some(mut item) = home_item(snapshot.view(), sid, rk).cloned() else { return };
     if let Some(resume_ns) = resume_ns { item.resume_ms = resume_ns.max(0) / 1_000_000; }
     // Home is the container's ROOT and a card press is the user acting on it, so there is nothing
     // above it to spend — `Trail::reset()` stood here and was a no-op in the only case that could
     // reach it (see `apply_item_action`'s note on `from_home`).
-    let _ = (source, entry);
     unsafe { activate_card(&mut app.player.session, &mut app.adapters.player, &item, resume_ns.is_some(), HUD_LINGER_MS,
         Some(ret), &mut app.pages, &mut app.bridge, &mut app.menu_play_await, now); }
 }

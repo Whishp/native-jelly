@@ -103,12 +103,14 @@ pub(crate) const MIN_QUERY: usize = 2;
 
 /// The typed shelves, in the order they are drawn — **fixed**, never the server's ranking.
 /// `ui_kits/tv-app/SearchScreen.jsx`: "Results are ranked inside a shelf, never across them."
-pub(crate) const KINDS: [Kind; 5] = [
+pub(crate) const KINDS: [Kind; 7] = [
     Kind::Movie,
     Kind::Show,
     Kind::Episode,
     Kind::Person,
     Kind::Collection,
+    Kind::OnlineMovie,
+    Kind::OnlineShow,
 ];
 
 /// How many shelves there are — the index space every per-source projection is keyed by.
@@ -124,6 +126,10 @@ pub(crate) enum Kind {
     /// shelf" a data question.
     Person,
     Collection,
+    /// Videolibarr online catalog movies (`sid == online::POSTER_SERVER_ID`).
+    OnlineMovie,
+    /// Videolibarr online catalog series (`sid == online::POSTER_SERVER_ID`).
+    OnlineShow,
 }
 
 impl Kind {
@@ -135,6 +141,8 @@ impl Kind {
             Kind::Episode => nj_platform::i18n::msg::browse_kind_episodes(),
             Kind::Person => nj_platform::i18n::msg::browse_detail_cast(),
             Kind::Collection => nj_platform::i18n::msg::browse_kind_collections(),
+            Kind::OnlineMovie => "Каталог · Фильмы",
+            Kind::OnlineShow => "Каталог · Сериалы",
         }
     }
     /// The count read-out beside it — how many RESULTS are on this shelf, as one complete
@@ -157,6 +165,8 @@ impl Kind {
             Kind::Episode => &["episode"],
             Kind::Person => &["actor", "director"],
             Kind::Collection => &["collection"],
+            Kind::OnlineMovie => &["online_movie"],
+            Kind::OnlineShow => &["online_show"],
         }
     }
 }
@@ -440,9 +450,11 @@ const LIMIT: i64 = 12;
 /// and Home's shelves carry. A `CardRow` itself animates a row of any length.
 const SHELF_MAX: usize = crate::catalog_fetch::MAX_SHELF_ITEMS;
 
-/// Fetch-slot ceiling — the registry's own `MAX_SERVERS`, named rather than copied, so raising the
-/// ceiling cannot leave this module quietly never asking the extra servers.
-const NSRC: usize = crate::catalog::MAX_SERVERS;
+/// Virtual search slot dedicated to the Videolibarr online catalog (never collides with catalog slots).
+const ONLINE_SLOT: usize = crate::catalog::MAX_SERVERS;
+
+/// Fetch-slot ceiling — the registry's own `MAX_SERVERS` + 1 slot for Videolibarr online search.
+const NSRC: usize = crate::catalog::MAX_SERVERS + 1;
 
 /// What one source's finished fetch delivers. `None` means the fetch FAILED (transport, parse, or
 /// a panicking worker) and must be retried — kept distinguishable from a successful answer that
@@ -533,9 +545,13 @@ impl Source {
 /// A profile switch can additionally deactivate only the middle slot, so even that post-sign-out
 /// window is not necessarily contiguous. Collecting at most 16 indices is the honest shape.
 fn slots() -> Vec<usize> {
-    crate::catalog::server_ids()
-        .filter_map(|id| ((id.raw() as usize) < NSRC).then_some(id.raw() as usize))
-        .collect()
+    let mut out: Vec<usize> = crate::catalog::server_ids()
+        .filter_map(|id| ((id.raw() as usize) < ONLINE_SLOT).then_some(id.raw() as usize))
+        .collect();
+    if crate::online::config_current().is_configured() {
+        out.push(ONLINE_SLOT);
+    }
+    out
 }
 
 /// How many sources this store fans out over — the width of [`slots`].
@@ -1255,6 +1271,10 @@ fn maybe_spawn(state: &mut SearchState, adapter: &Arc<SearchAdapter>, i: usize) 
         // the mailbox is filled OUTSIDE the guard so a panicking fetch still lands — as a FAILURE
         // (None), not as an answer of "this server has nothing"
         let what = catch_unwind(|| {
+            if i == ONLINE_SLOT {
+                let cards = crate::online::search(&q).ok()?;
+                return Some((project_online(&cards), false));
+            }
             // sectionId 0 = every section, which `opt_int` sends by omitting it. The Search screen
             // is deliberately account-wide: `sectionId` only RANKS (measured — every other
             // section's rows still come back), so it could not scope this even if we wanted it to.
@@ -1350,6 +1370,33 @@ fn project(
 /// WORKER THREAD: [`project`] for a Jellyfin answer — its title groups into their shelves, a
 /// BoxSet as a collection hit, each matching person as a Cast & Crew row; every row built straight
 /// from the `BaseItemDto`.
+fn project_online(cards: &[crate::online::OnlineCard]) -> Projection {
+    let mut out: Projection = Default::default();
+    let sid = crate::online::POSTER_SERVER_ID;
+    let movie_k = KINDS.iter().position(|x| *x == Kind::OnlineMovie);
+    let show_k = KINDS.iter().position(|x| *x == Kind::OnlineShow);
+    for card in cards {
+        let (slot, kind_id) = match card.kind {
+            crate::online::OnlineKind::Movie => (movie_k, 0),
+            crate::online::OnlineKind::Series => (show_k, 1),
+        };
+        let Some(k) = slot else { continue };
+        out[k].push(Item::Media(PmsMovie {
+            sid,
+            rk: crate::online::format_rk(card.kind, card.tmdb_id),
+            title: card.display_title().to_owned(),
+            year: card.year.unwrap_or(0),
+            thumb: card.poster.clone(),
+            art: card.backdrop.clone(),
+            summary: card.overview.clone(),
+            kind: kind_id,
+            unwatched: true,
+            ..Default::default()
+        }));
+    }
+    out
+}
+
 fn project_jf(found: &crate::jf::JfSearch, sid: ServerId, favs: &[(ServerId, i64, bool)]) -> Projection {
     let mut out: Projection = Default::default();
     for ((_, rows), (_, kind, _)) in found.groups.iter().zip(crate::jf::SEARCH_GROUPS) {

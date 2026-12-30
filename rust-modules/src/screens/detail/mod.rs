@@ -52,7 +52,7 @@ use crate::ui::{hero_alpha, theme, Env, Painter, Rect, Spring, View};
 use std::borrow::Cow;
 use std::cell::Cell;
 
-use super::registry::{hold_card, hold_menu, ItemMenuKind, AppFx, AppMsg, ContentArg, ContentLike, ContentReq, PageMemory, DetailIdentity, DetailKey, DetailMemory, ContentPanel};
+use super::registry::{hold_card, hold_menu, ItemMenuKind, AppFx, AppMsg, ContentArg, ContentLike, ContentReq, OnlineCmd, PageMemory, DetailIdentity, DetailKey, DetailMemory, ContentPanel};
 
 const FIRST_ITEM_ELEM: u32 = 2048;
 
@@ -251,6 +251,10 @@ pub(crate) struct DetailScreen {
     /// it can answer without constructing a throwaway empty owner. Derived, not logical state —
     /// deliberately absent from [`SHAPE`].
     spot_facts: SpotFacts,
+    /// Pending Videolibarr add+grab download request (render/transient only, not hashed in `SHAPE`).
+    online_grab_rx: Option<std::sync::mpsc::Receiver<Result<i64, crate::online::ApiError>>>,
+    /// Set once this page added the online title to Videolibarr library.
+    online_in_lib: bool,
 }
 
 /// Snapshot of every metadata-dependent read [`DetailScreen::spot`] needs, taken while a real
@@ -440,6 +444,8 @@ impl DetailScreen {
             layout_pinned: Cell::new(false),
             drawn_flow: Cell::new(None),
             spot_facts: SpotFacts::default(),
+            online_grab_rx: None,
+            online_in_lib: false,
         }
     }
 
@@ -1656,6 +1662,21 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Machine<H> for Det
                 if self.favourite.poll() {
                     fx.invalidate(Provenance::Landing(fx.from()));
                 }
+                if let Some(rx) = &self.online_grab_rx {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            self.online_grab_rx = None;
+                            if res.is_ok() {
+                                self.online_in_lib = true;
+                            }
+                            fx.invalidate(Provenance::Landing(fx.from()));
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            self.online_grab_rx = None;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
+                }
                 Handled::Yes
             }
             ScreenEvent::Enter(_) => {
@@ -2524,8 +2545,18 @@ impl DetailScreen {
                         .draw(&Env::inert(), p)
                 }
                 hero::HeroCtl::AddToPlaylist if !self.row_compact && rect.w > hero::CD => {
-                    Button::new(nj_platform::i18n::msg::jellyfin_playlist_add_c().as_ptr(), theme::size::BODY, rect)
-                        .icon(crate::ui::icons::Icon::Plus)
+                    let (label, icon) = match self.online_in_lib_opt(meta) {
+                        Some(in_lib) => (
+                            hero::online_download_label(in_lib),
+                            if in_lib { crate::ui::icons::Icon::Check } else { crate::ui::icons::Icon::Plus },
+                        ),
+                        None => (
+                            nj_platform::i18n::msg::jellyfin_playlist_add_c(),
+                            crate::ui::icons::Icon::Plus,
+                        ),
+                    };
+                    Button::new(label.as_ptr(), theme::size::BODY, rect)
+                        .icon(icon)
                         .focused(focused)
                         .palette(palette)
                         .ground(ground)
@@ -2533,22 +2564,31 @@ impl DetailScreen {
                         .draw(&Env::inert(), p)
                 }
                 hero::HeroCtl::Alt | hero::HeroCtl::Version | hero::HeroCtl::Tracks if !self.row_compact => {
+                    let is_online = self.online();
                     let label = match ctl {
-                        hero::HeroCtl::Alt => hero::alt_label(),
-                        hero::HeroCtl::Version => hero::version_label(),
+                        hero::HeroCtl::Alt => if is_online { hero::online_alt_label() } else { hero::alt_label() },
+                        hero::HeroCtl::Version => if is_online { hero::online_releases_label() } else { hero::version_label() },
                         _ => hero::tracks_label(),
                     };
-                    Button::new(label.as_ptr(), theme::size::BODY, rect)
-                        .trailing_icon(crate::ui::icons::Icon::ChevronDown)
+                    let mut btn = Button::new(label.as_ptr(), theme::size::BODY, rect)
                         .focused(focused)
                         .palette(palette)
                         .ground(ground)
-                        .scale(scale)
-                        .draw(&Env::inert(), p)
+                        .scale(scale);
+                    if !(is_online && ctl == hero::HeroCtl::Alt) {
+                        btn = btn.trailing_icon(crate::ui::icons::Icon::ChevronDown);
+                    }
+                    btn.draw(&Env::inert(), p)
                 }
                 ctl => {
                     let icon = match ctl {
-                        hero::HeroCtl::AddToPlaylist => crate::ui::icons::Icon::Plus,
+                        hero::HeroCtl::AddToPlaylist => {
+                            if self.online_in_lib_opt(meta) == Some(true) {
+                                crate::ui::icons::Icon::Check
+                            } else {
+                                crate::ui::icons::Icon::Plus
+                            }
+                        }
                         hero::HeroCtl::GoToShow => crate::ui::icons::Icon::Show,
                         hero::HeroCtl::Restart => crate::ui::icons::Icon::Restart,
                         hero::HeroCtl::Shuffle => crate::ui::icons::Icon::Shuffle,
@@ -3483,24 +3523,59 @@ impl DetailScreen {
         true
     }
 
+    fn online(&self) -> bool {
+        crate::online::is_online_server(self.sid)
+    }
+
+    fn online_in_lib_opt(&self, meta: crate::metadata::MetadataView<'_>) -> Option<bool> {
+        if !self.online() {
+            return None;
+        }
+        let in_lib = self.online_in_lib
+            || self
+                .detail(meta)
+                .and_then(|d| d.online.as_ref())
+                .is_some_and(|o| o.in_watchlist);
+        Some(in_lib)
+    }
+
     fn hero_set(&self, meta: crate::metadata::MetadataView<'_>) -> hero::HeroSet {
-        let (restart, shuffle, mark, version, tracks, playlist) = self
+        let is_online = self.online();
+        let (restart, shuffle, mark, version, tracks, playlist, online_alt) = self
             .detail(meta)
             .map(|d| {
-                (
-                    hero::has_restart(hero::hero_resume_ns(d)),
-                    hero::offers_shuffle(d),
-                    hero::hero_mark(d),
-                    d.versions.len() > 1,
-                    d.has_track_choice(),
-                    // A Jellyfin file identifies its own server format. Movies without a file
-                    // can also go in a playlist, using the page's registered server.
-                    d.kind == "movie"
-                        && (crate::jf::convert::media_source_id(&d.part).is_some()
-                            || (d.part.is_empty() && crate::catalog::client_for(d.sid).is_some_and(|c| c.jf().is_some()))),
-                )
+                if is_online {
+                    let has_jf = d
+                        .online
+                        .as_ref()
+                        .and_then(|o| o.jellyfin_item_id.as_deref())
+                        .is_some_and(|id| !id.is_empty());
+                    (
+                        hero::has_restart(hero::hero_resume_ns(d)),
+                        false,
+                        hero::hero_mark(d),
+                        true,  // "Раздачи" pill
+                        false,
+                        true,  // "Скачать" / "В библиотеке" pill
+                        has_jf,
+                    )
+                } else {
+                    (
+                        hero::has_restart(hero::hero_resume_ns(d)),
+                        hero::offers_shuffle(d),
+                        hero::hero_mark(d),
+                        d.versions.len() > 1,
+                        d.has_track_choice(),
+                        // A Jellyfin file identifies its own server format. Movies without a file
+                        // can also go in a playlist, using the page's registered server.
+                        d.kind == "movie"
+                            && (crate::jf::convert::media_source_id(&d.part).is_some()
+                                || (d.part.is_empty() && crate::catalog::client_for(d.sid).is_some_and(|c| c.jf().is_some()))),
+                        false,
+                    )
+                }
             })
-            .unwrap_or((false, false, PosterMark::None, false, false, false));
+            .unwrap_or((false, false, PosterMark::None, false, false, false, false));
         // The preview path replaced the disc. Play Trailer stays in the item menu. (Confirmed as
         // the shipped decision by `screens::detail::tests` — see
         // `a_movie_trailer_disc_plays_the_extra_from_the_start` et al., which explicitly assert
@@ -3514,7 +3589,7 @@ impl DetailScreen {
             tracks,
             playlist,
             show: self.detail(meta).is_some_and(|d| hero::offers_show(d)),
-            alt: self.alt_available(meta),
+            alt: if is_online { online_alt } else { self.alt_available(meta) },
             mark,
             favourite: self.favourite.known().is_some() && self.can_be_favourite(meta),
         }
@@ -3539,17 +3614,18 @@ impl DetailScreen {
     /// The hero row's live widths, for the shape the page settled on.
     fn row_widths(&self, set: hero::HeroSet, measure: &dyn nj_machine::machine::Measure, meta: crate::metadata::MetadataView<'_>) -> hero::HeroWidths {
         let unfurl = self.disc_unfurl.map(|s| s.pos);
+        let online_in_lib = self.online_in_lib_opt(meta);
         if self.row_compact {
-            hero::compact_widths(measure, set, unfurl, self.named_show(meta), self.favourite.known() == Some(true))
+            hero::compact_widths_ex(measure, set, unfurl, self.named_show(meta), self.favourite.known() == Some(true), online_in_lib)
         } else {
-            hero::hero_widths(measure, set, set.restart, unfurl, self.named_show(meta))
+            hero::hero_widths_ex(measure, set, set.restart, unfurl, self.named_show(meta), online_in_lib)
         }
     }
 
     /// The slot and the label `ctl` unfurls to in this page's row, if it does.
     fn row_verb(&self, ctl: hero::HeroCtl, meta: crate::metadata::MetadataView<'_>) -> Option<(usize, &'static std::ffi::CStr)> {
         if self.row_compact {
-            hero::compact_verb(ctl, self.named_show(meta), self.favourite.known() == Some(true))
+            hero::compact_verb_ex(ctl, self.named_show(meta), self.favourite.known() == Some(true), self.online_in_lib_opt(meta))
         } else {
             hero::disc_verb(ctl, self.named_show(meta))
         }
@@ -3606,6 +3682,9 @@ impl DetailScreen {
                 // threshold fires on the very NEXT `tick` rather than after a full `SETTLE_S`.
                 self.pending_season = Some(i);
                 self.season_settle = season::SETTLE_S;
+            }
+            Some(Located::Episode(i, _)) if self.online() => {
+                self.play_episode_at(i, false, fx, meta);
             }
             Some(Located::Episode(_, _)) => {
                 let action = self
@@ -3713,7 +3792,28 @@ impl DetailScreen {
                 }
             }
             hero::HeroCtl::AddToPlaylist => {
-                if self.hero_set(meta).playlist {
+                if self.online() {
+                    if self.online_grab_rx.is_some() {
+                        return;
+                    }
+                    if let Some(d) = self.detail(meta) {
+                        if let Some(card) = d.online_card() {
+                            let season = d.is_show.then(|| {
+                                d.seasons
+                                    .get(d.cur_season)
+                                    .map(|s| s.index as i32)
+                                    .filter(|&n| n > 0)
+                            }).flatten();
+                            let (reply, rx) = std::sync::mpsc::channel();
+                            self.online_grab_rx = Some(rx);
+                            fx.push(Fx::App(AppFx::Online(OnlineCmd::AddAndGrab {
+                                card,
+                                season,
+                                reply,
+                            })));
+                        }
+                    }
+                } else if self.hero_set(meta).playlist {
                     self.content(fx, ContentReq::Panel(ContentPanel::AddToPlaylist));
                 }
             }
@@ -3744,6 +3844,43 @@ impl DetailScreen {
                 self.content(fx, ContentReq::Play { play, resume_ns: 0, tracks: None });
             }
             hero::HeroCtl::Alt | hero::HeroCtl::Version | hero::HeroCtl::Tracks => {
+                if self.online() {
+                    if ctl == hero::HeroCtl::Alt {
+                        let jf_id = self
+                            .detail(meta)
+                            .and_then(|d| d.online.as_ref())
+                            .and_then(|o| o.jellyfin_item_id.clone());
+                        let jf_sid = crate::catalog::server_ids()
+                            .into_iter()
+                            .find(|&sid| crate::catalog::client_for(sid).is_some_and(|c| c.jf().is_some()));
+                        if let (Some(sid), Some(rk)) = (jf_sid, jf_id) {
+                            self.content(fx, ContentReq::Push(ContentArg::Detail { sid, rk }));
+                        }
+                    } else if ctl == hero::HeroCtl::Version {
+                        let season = self.detail(meta).and_then(|d| {
+                            d.is_show.then(|| {
+                                d.seasons
+                                    .get(d.cur_season)
+                                    .map(|s| s.index as i32)
+                                    .filter(|&n| n > 0)
+                            })?
+                        });
+                        let resume_ms = self
+                            .detail(meta)
+                            .map(|d| hero::hero_resume_ns(d) / 1_000_000)
+                            .unwrap_or(0);
+                        self.content(
+                            fx,
+                            ContentReq::Panel(ContentPanel::OnlineReleases {
+                                season,
+                                episode: None,
+                                auto_play: false,
+                                resume_ms,
+                            }),
+                        );
+                    }
+                    return;
+                }
                 let set = self.hero_set(meta);
                 if let Some(i) = hero::index_of(set, ctl) {
                     let widths = self.row_widths(set, cx.measure, meta);
@@ -3761,6 +3898,39 @@ impl DetailScreen {
                 }
             }
             hero::HeroCtl::MarkWatched | hero::HeroCtl::MarkUnwatched => {
+                if self.online() {
+                    if let Some(d) = self.detail(meta) {
+                        if let Some(card) = d.online_card() {
+                            let watched = ctl == hero::HeroCtl::MarkWatched;
+                            let prev = crate::online::progress::get(&d.rk);
+                            let entry = crate::online::OnlineProgressEntry {
+                                key: d.rk.clone(),
+                                kind: card.kind,
+                                tmdb_id: card.tmdb_id,
+                                title: card.title,
+                                title_ru: card.title_ru,
+                                year: card.year,
+                                poster: card.poster,
+                                backdrop: card.backdrop,
+                                position_ms: if watched { d.dur_ms } else { 0 },
+                                duration_ms: d.dur_ms,
+                                watched,
+                                updated_at: crate::online::progress::now_unix_secs(),
+                                ..prev.unwrap_or_default()
+                            };
+                            crate::online::progress::record(entry);
+                            fx.push(Fx::App(AppFx::Store(
+                                StoreId::Metadata,
+                                StoreCmd::Metadata(MetadataCmd::SetWatchedLocal {
+                                    sid: d.sid,
+                                    rk: d.rk.clone(),
+                                    on: watched,
+                                }),
+                            )));
+                        }
+                    }
+                    return;
+                }
                 if let Some(d) = self.detail(meta) {
                     fx.push(Fx::App(AppFx::Store(
                         StoreId::ViewState,
@@ -3786,6 +3956,96 @@ impl DetailScreen {
 
     fn play_hero<H: ContentLike>(&mut self, from_start: bool, fx: &mut Effects<'_, H>, meta: crate::metadata::MetadataView<'_>) -> bool {
         let Some(d) = self.detail(meta) else { return false };
+        if d.is_online() {
+            let (season, episode, ep_title, ep_still) = if d.is_show {
+                let ep = hero::hero_episode(d).or_else(|| d.episodes.first());
+                match ep {
+                    Some(e) => (
+                        Some(e.season as i32),
+                        Some(e.index as i32),
+                        e.title.clone(),
+                        e.thumb.clone(),
+                    ),
+                    None => (
+                        d.seasons.get(d.cur_season).map(|s| s.index as i32).or(Some(1)),
+                        Some(1),
+                        String::new(),
+                        String::new(),
+                    ),
+                }
+            } else {
+                (None, None, String::new(), String::new())
+            };
+            let resume_ms = if from_start {
+                0
+            } else {
+                hero::hero_resume_ns(d) / 1_000_000
+            };
+            // Instant resume if we already have a cached TorrServer stream URL for this exact movie/episode!
+            if let Some(prog) = crate::online::progress::get(&d.rk) {
+                let same_target = !d.is_show || (prog.season == season && prog.episode == episode);
+                if same_target && !prog.stream_url.is_empty() {
+                    let decl = serde_json::from_str::<serde_json::Value>(&prog.release_json)
+                        .ok()
+                        .and_then(|v| crate::online::OnlineRelease::from_json(&v))
+                        .map(|r| r.playback_decl())
+                        .unwrap_or(crate::online::PlaybackDecl {
+                            vcodec: "hevc".into(),
+                            acodec: "ac3".into(),
+                            is_4k: false,
+                            dovi_profile: 0,
+                            atmos: false,
+                        });
+                    let ctx = match (season, episode) {
+                        (Some(s), Some(e)) if !ep_title.is_empty() => format!("S{s:02}E{e:02} \u{b7} {ep_title}"),
+                        (Some(s), Some(e)) => format!("S{s:02}E{e:02}"),
+                        _ => prog.release_title.clone(),
+                    };
+                    let card = d.online_card().unwrap_or_default();
+                    let meta_play = crate::online::OnlinePlayMeta {
+                        key: d.rk.clone(),
+                        kind: card.kind,
+                        tmdb_id: card.tmdb_id,
+                        title: card.title,
+                        title_ru: card.title_ru,
+                        year: card.year,
+                        poster: card.poster,
+                        backdrop: card.backdrop,
+                        season,
+                        episode,
+                        episode_title: ep_title,
+                        still: ep_still,
+                        resume_ms,
+                        torrent_hash: prog.torrent_hash,
+                        file_id: prog.file_id,
+                        stream_url: prog.stream_url.clone(),
+                        release_title: prog.release_title,
+                        release_json: prog.release_json,
+                    };
+                    self.content(
+                        fx,
+                        ContentReq::PlayOnline {
+                            title: d.title.clone(),
+                            ctx,
+                            url: prog.stream_url,
+                            decl,
+                            meta: meta_play,
+                        },
+                    );
+                    return true;
+                }
+            }
+            self.content(
+                fx,
+                ContentReq::Panel(ContentPanel::OnlineReleases {
+                    season,
+                    episode,
+                    auto_play: true,
+                    resume_ms,
+                }),
+            );
+            return true;
+        }
         if d.is_show {
             let i = hero::hero_episode(d).and_then(|ep| {
                 d.episodes
@@ -3854,6 +4114,18 @@ impl DetailScreen {
         fx: &mut Effects<'_, H>,
     ) -> bool {
         let Some(ep) = episode else { return false };
+        if d.is_online() {
+            self.content(
+                fx,
+                ContentReq::Panel(ContentPanel::OnlineReleases {
+                    season: Some(ep.season as i32),
+                    episode: Some(ep.index as i32),
+                    auto_play: false,
+                    resume_ms: if from_start { 0 } else { ep.resume_ms },
+                }),
+            );
+            return true;
+        }
         // Clone the complete command/request payload before the store write. `Detail` and
         // `Episode` live in the metadata store's replaceable slot; no borrow of either may cross a
         // mutation, even when this particular command currently replaces only NowPlaying.

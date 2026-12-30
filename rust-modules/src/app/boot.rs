@@ -951,6 +951,10 @@ pub(crate) unsafe fn construct(
             session = adopted;
         }
     }
+    if !controlled {
+        let _ = crate::online::load_config();
+        crate::online::progress::load();
+    }
     let dev_primary = if let Some((origin, stored)) = &jf_stored {
         Some(crate::catalog::session::ServerRef {
             address: origin.host().to_owned(), port: i64::from(origin.port()),

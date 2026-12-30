@@ -27,9 +27,9 @@ pub(super) struct Resources {
     scope_line: Option<CString>,
     recents: Option<crate::search::recents::RecentsSnapshot>,
     recent_runs: Vec<CString>,
-    titles: [CString; 5],
-    count_keys: [Option<(Kind, usize)>; 5],
-    counts: [CString; 5],
+    titles: [CString; crate::search::KINDS.len()],
+    count_keys: [Option<(Kind, usize)>; crate::search::KINDS.len()],
+    counts: [CString; crate::search::KINDS.len()],
 }
 
 impl Resources {
@@ -120,8 +120,8 @@ impl Resources {
 /// `shelves()` is compact: a kind with no results has no shelf at all. Filing counts by position in
 /// that list put every count after a missing kind one slot early, so a search with no TV Shows
 /// headed its Episodes shelf with the Cast & Crew count ("Episodes 2 people").
-fn count_keys(shelves: &[crate::search::Shelf]) -> [Option<(Kind, usize)>; 5] {
-    let mut keys = [None; 5];
+fn count_keys(shelves: &[crate::search::Shelf]) -> [Option<(Kind, usize)>; crate::search::KINDS.len()] {
+    let mut keys = [None; crate::search::KINDS.len()];
     for shelf in shelves {
         keys[layout::ordinal(shelf.kind) as usize] = Some((shelf.kind, shelf.items.len()));
     }
@@ -452,7 +452,7 @@ pub(super) fn tile<H: SearchLike>(
     stop(
         screen,
         model.elems[col],
-        if matches!(model.kind, Kind::Movie | Kind::Show | Kind::Episode) {
+        if matches!(model.kind, Kind::Movie | Kind::Show | Kind::Episode | Kind::OnlineMovie | Kind::OnlineShow) {
             ElemKind::Card
         } else {
             ElemKind::Bare

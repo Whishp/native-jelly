@@ -462,6 +462,7 @@ fn mount_page(
         SettingsPage::Favourites => Box::new(super::onboard::OnboardScreen::settings(entry, cx.views)),
         SettingsPage::Picker(kind) => Box::new(super::preferences::PickerPage::new(entry, kind)),
         SettingsPage::RootBack => Box::new(super::root_back::RootBackPage::new(entry)),
+        SettingsPage::Videolibarr => Box::new(super::online_settings::OnlineSettingsPage::new(entry)),
     }
 }
 
@@ -963,6 +964,7 @@ enum RootId {
     ShowClock,
     CompressLibrary,
     RootBack,
+    Videolibarr,
     HoldAcceleration,
     /// One server's switch. Its key is [`PLAINTEXT_KEY_BASE`] plus its position in the section
     /// ([`root_form`] assigns it); its identity is the machine, so a rebuild keeps the row.
@@ -991,6 +993,7 @@ impl FormId for RootId {
             RootId::Legal => 8,
             RootId::About => 9,
             RootId::RootBack => 10,
+            RootId::Videolibarr => 15,
             RootId::HoldAcceleration => 12,
             // the base; `root_form` adds the position (`item_keyed`)
             RootId::Plaintext(_) => PLAINTEXT_KEY_BASE,
@@ -1278,6 +1281,14 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             .detail(nj_platform::i18n::msg::settings_about_detail())
             .chevron(true),
     );
+    let online = FormSection::new("Каталог").item(
+        RootId::Videolibarr,
+        RowKind::Nav(SettingsPage::Videolibarr),
+        Action::Door,
+        Row::new("Videolibarr")
+            .detail("URL, API-ключ и источник каталога")
+            .chevron(true),
+    );
     Form::new()
         .section(libraries)
         .section(playback)
@@ -1285,6 +1296,7 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
         .section(plaintext)
         .section(privacy)
         .section(about)
+        .section(online)
 }
 
 impl RootPage {

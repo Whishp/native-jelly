@@ -451,7 +451,7 @@ fn probe_of_code(code: u8) -> Option<Outcome> {
 /// with the previous account's token.
 pub fn client_for(id: ServerId) -> Option<&'static Client> {
     let i = id.index()?;
-    if ACTIVE.load(Ordering::Acquire) & (1u32 << i) == 0 {
+    if i >= SLOTS.len() || ACTIVE.load(Ordering::Acquire) & (1u32 << i) == 0 {
         return None;
     }
     let p = SLOTS.get(i)?.load(Ordering::Acquire);

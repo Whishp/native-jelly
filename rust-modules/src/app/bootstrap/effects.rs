@@ -46,7 +46,7 @@ fn home_command(command: &crate::screens::registry::HomeCmd) -> Value {
         HomeCmd::FocusGrid { row,col } => json!({"focus_grid":[row,col]}),
         HomeCmd::Hero => json!("hero"),
         HomeCmd::FocusStrip(tab) => json!({"focus_strip":match tab {
-            HomeTab::Home => "home", HomeTab::Movies => "movies", HomeTab::Shows => "shows", HomeTab::Search => "search", HomeTab::Playlists => "playlists", HomeTab::Others => "others", HomeTab::LiveTv => "livetv", HomeTab::Favourites => "favourites" }}),
+            HomeTab::Home => "home", HomeTab::Movies => "movies", HomeTab::Shows => "shows", HomeTab::Search => "search", HomeTab::Playlists => "playlists", HomeTab::Others => "others", HomeTab::LiveTv => "livetv", HomeTab::Favourites => "favourites", HomeTab::Online => "online" }}),
         HomeCmd::Flip(delta) => json!({"flip":delta}),
         HomeCmd::SelectHero(index) => json!({"select_hero":index}),
         HomeCmd::PinHero(index) => json!({"pin_hero":index}),
@@ -217,9 +217,13 @@ fn content_request(request: &crate::screens::registry::ContentReq) -> Result<Val
             ContentPanel::About => json!("about"),
             ContentPanel::Bio => json!("bio"),
             ContentPanel::CollectionAbout => json!("collection_about"),
+            ContentPanel::OnlineReleases { season, episode, auto_play, resume_ms } =>
+                json!({"online_releases":[season, episode, auto_play, resume_ms]}),
         }}),
+        ContentReq::OpenVideolibarrSettings => json!("open_videolibarr_settings"),
         // Full playback still needs its own controlled bootstrap and resource/result contract.
-        ContentReq::Play { .. } => return Err("unsupported controlled playback effect"),
+        ContentReq::Play { .. } | ContentReq::PlayOnline { .. } =>
+            return Err("unsupported controlled playback effect"),
     })
 }
 
@@ -232,6 +236,7 @@ pub(crate) fn app(effect: &AppFx) -> Result<Value, &'static str> {
         AppFx::Favourite { .. } | AppFx::FavouriteState { .. } | AppFx::Favourites { .. } =>
             return Err("unsupported controlled favourites effect"),
         AppFx::JfAuth(_) => return Err("unsupported controlled Jellyfin sign-in effect"),
+        AppFx::Online(_) => return Err("unsupported controlled online catalog effect"),
         AppFx::Store(id, command) => json!({"store":id.ord().0,"command":store(command)?}),
         AppFx::StoreWork(work) => json!({"work":work_value(work)?}),
         AppFx::Content(req) => json!({"content":content_request(req)?}),

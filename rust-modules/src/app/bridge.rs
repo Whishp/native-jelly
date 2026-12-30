@@ -840,6 +840,7 @@ impl Bridge {
                 AppArg::Playlists { .. } => HomeTab::Playlists,
                 AppArg::LiveTv { .. } => HomeTab::LiveTv,
                 AppArg::Favourites { .. } => HomeTab::Favourites,
+                AppArg::Online => HomeTab::Online,
                 _ => HomeTab::Home,
             };
             d.nav.tabs.strip_fallback = Some(tab.strip_elem());
@@ -1585,7 +1586,71 @@ impl Bridge {
             AppFx::Player(req) => self.player_reqs.push(req),
             AppFx::ItemMenu(req) => self.item_menu_reqs.push(req),
             AppFx::JfAuth(command) => super::jf_login::execute(self, command),
+            AppFx::Online(command) => self.execute_online_cmd(command),
             AppFx::RemoteSubtitle(command) => self.metadata_mut().remote_subtitle(command),
+        }
+    }
+
+    fn execute_online_cmd(&mut self, cmd: crate::screens::registry::OnlineCmd) {
+        use crate::screens::registry::OnlineCmd;
+        match cmd {
+            OnlineCmd::LoadShelves { source, reply } => {
+                nj_base::task::spawn_small("online-shelves", move || {
+                    let res = crate::online::home_shelves(source);
+                    let _ = reply.send(res);
+                    nj_machine::idle::invalidate();
+                });
+            }
+            OnlineCmd::SearchReleases { card, season, episode, reply } => {
+                nj_base::task::spawn_small("online-releases", move || {
+                    let res = crate::online::search_releases(&card, season, episode);
+                    let _ = reply.send(res);
+                    nj_machine::idle::invalidate();
+                });
+            }
+            OnlineCmd::PrepareStream { release, kind, title, season, episode, reply } => {
+                nj_base::task::spawn_small("online-prepare", move || {
+                    let res = crate::online::prepare_stream(&release, kind, &title, season, episode);
+                    let _ = reply.send(res);
+                    nj_machine::idle::invalidate();
+                });
+            }
+            OnlineCmd::DownloadRelease { card, release, season, episode, reply } => {
+                nj_base::task::spawn_small("online-download", move || {
+                    let res = crate::online::download_release(&card, &release, season, episode);
+                    let _ = reply.send(res);
+                    nj_machine::idle::invalidate();
+                });
+            }
+            OnlineCmd::AddAndGrab { card, season, reply } => {
+                nj_base::task::spawn_small("online-grab", move || {
+                    let res = crate::online::add_to_watchlist(&card).and_then(|id| {
+                        let _ = crate::online::grab_watchlist(id, season);
+                        Ok(id)
+                    });
+                    let _ = reply.send(res);
+                    nj_machine::idle::invalidate();
+                });
+            }
+            OnlineCmd::SaveAndTest { url, api_key, default_source, reply } => {
+                nj_base::task::spawn_small("online-test", move || {
+                    let cfg = crate::online::OnlineConfig { url, api_key, default_source };
+                    if let Err(err) = crate::online::save_config(cfg) {
+                        let _ = reply.send(Err(err));
+                    } else {
+                        match crate::online::status(None) {
+                            Ok(st) => {
+                                crate::online::progress::spawn_refresh_from_server();
+                                let _ = reply.send(Ok(st));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e.message().to_owned()));
+                            }
+                        }
+                    }
+                    nj_machine::idle::invalidate();
+                });
+            }
         }
     }
 
@@ -2693,6 +2758,7 @@ fn pill_of_arg(arg: &AppArg, rig: &Bridge) -> Option<usize> {
         AppArg::Playlists { item: None, .. } => HomeTab::Playlists,
         AppArg::LiveTv { .. } => HomeTab::LiveTv,
         AppArg::Favourites { .. } => HomeTab::Favourites,
+        AppArg::Online => HomeTab::Online,
         AppArg::Library => {
             let directory = rig.directory.view();
             HomeTab::library(directory.sections().get(directory.current()?)?.kind)
@@ -2741,6 +2807,7 @@ pub(crate) fn nav_tab(
             let Some(sid) = rig.chrome.playlist_server() else { return };
             AppArg::Favourites { sid }
         }
+        HomeTab::Online => AppArg::Online,
     };
     nav_peer(d, arg, ret);
 }
@@ -3090,7 +3157,7 @@ pub(crate) fn text_field_owns_input(d: &Dispatcher<AppHost>) -> bool {
                 .is_some_and(|screen| screen.is::<crate::screens::jf_login::JfLoginScreen>()))
         // A family page answers to the surface, which has no way to name its type from here.
         || (!d.surface_up() && matches!(d.top_arg(), Some(AppArg::Playlists { item: None, .. })))
-        || matches!(d.top_surface_name(), Some(crate::screens::root_back::NAME | crate::screens::playlists::ADD_NAME))
+        || matches!(d.top_surface_name(), Some(crate::screens::root_back::NAME | crate::screens::playlists::ADD_NAME | crate::screens::online_settings::NAME))
 }
 
 /// **Does the page under the pointer glide at the screen's edges?** No surface is up and the top

@@ -97,6 +97,11 @@ pub(crate) fn alt_label() -> &'static CStr { nj_platform::i18n::msg::browse_deta
 pub(crate) fn version_label() -> &'static CStr { nj_platform::i18n::msg::browse_detail_version_c() }
 pub(crate) fn show_label() -> &'static CStr { nj_platform::i18n::msg::browse_menu_go_show_c() }
 pub(crate) fn tracks_label() -> &'static CStr { nj_platform::i18n::msg::browse_detail_tracks_c() }
+pub(crate) fn online_releases_label() -> &'static CStr { c"Раздачи" }
+pub(crate) fn online_download_label(in_lib: bool) -> &'static CStr {
+    if in_lib { c"В библиотеке" } else { c"Скачать" }
+}
+pub(crate) fn online_alt_label() -> &'static CStr { c"В Jellyfin" }
 
 fn mark_watched_label() -> &'static CStr { nj_platform::i18n::msg::browse_detail_mark_watched_c() }
 fn mark_unwatched_label() -> &'static CStr { nj_platform::i18n::msg::browse_detail_mark_unwatched_c() }
@@ -407,14 +412,33 @@ pub(crate) fn disc_verb(ctl: HeroCtl, name_show: bool) -> Option<(usize, &'stati
 
 /// The slot and the label of a control in a COMPACT row, where everything but Play is a disc that
 /// says what it does while a key has the focus on it. `starred` is the item's favourite mark.
+#[cfg(test)]
 pub(crate) fn compact_verb(ctl: HeroCtl, name_show: bool, starred: bool) -> Option<(usize, &'static CStr)> {
+    compact_verb_ex(ctl, name_show, starred, None)
+}
+
+pub(crate) fn compact_verb_ex(
+    ctl: HeroCtl,
+    name_show: bool,
+    starred: bool,
+    online_in_lib: Option<bool>,
+) -> Option<(usize, &'static CStr)> {
     use nj_platform::i18n::msg;
     disc_verb(ctl, name_show).or(match ctl {
-        HeroCtl::AddToPlaylist => Some((SLOT_PLAYLIST, msg::jellyfin_playlist_add_c())),
+        HeroCtl::AddToPlaylist => Some((
+            SLOT_PLAYLIST,
+            online_in_lib.map_or_else(msg::jellyfin_playlist_add_c, online_download_label),
+        )),
         HeroCtl::GoToShow => Some((SLOT_SHOW, show_label())),
-        HeroCtl::Version => Some((SLOT_VERSION, version_label())),
+        HeroCtl::Version => Some((
+            SLOT_VERSION,
+            if online_in_lib.is_some() { online_releases_label() } else { version_label() },
+        )),
         HeroCtl::Tracks => Some((SLOT_TRACKS, tracks_label())),
-        HeroCtl::Alt => Some((SLOT_ALT, alt_label())),
+        HeroCtl::Alt => Some((
+            SLOT_ALT,
+            if online_in_lib.is_some() { online_alt_label() } else { alt_label() },
+        )),
         HeroCtl::Favourite if starred => Some((SLOT_FAVOURITE, msg::jellyfin_favourites_remove_c())),
         HeroCtl::Favourite => Some((SLOT_FAVOURITE, msg::jellyfin_favourites_add_c())),
         _ => None,
@@ -466,12 +490,9 @@ pub(crate) fn hero_pill_w(measure: &dyn Measure, has_restart: bool) -> f32 {
     .max(PW)
 }
 
+#[cfg(test)]
 pub(crate) fn alt_pill_w(measure: &dyn Measure) -> f32 {
     pill_w(measure, alt_label(), theme::size::BODY, false, true)
-}
-
-pub(crate) fn version_pill_w(measure: &dyn Measure) -> f32 {
-    pill_w(measure, version_label(), theme::size::BODY, false, true)
 }
 
 pub(crate) fn tracks_pill_w(measure: &dyn Measure) -> f32 {
@@ -584,19 +605,35 @@ pub(crate) fn hero_widths(
     unfurl: [f32; DISC_SLOTS],
     named_show: bool,
 ) -> HeroWidths {
+    hero_widths_ex(measure, set, has_restart, unfurl, named_show, None)
+}
+
+pub(crate) fn hero_widths_ex(
+    measure: &dyn Measure,
+    set: HeroSet,
+    has_restart: bool,
+    unfurl: [f32; DISC_SLOTS],
+    named_show: bool,
+    online_in_lib: Option<bool>,
+) -> HeroWidths {
+    let ver_lbl = if online_in_lib.is_some() { online_releases_label() } else { version_label() };
+    let alt_lbl = if online_in_lib.is_some() { online_alt_label() } else { alt_label() };
     let mut widths = HeroWidths {
         pill: hero_pill_w(measure, has_restart),
-        version: version_pill_w(measure),
+        version: pill_w(measure, ver_lbl, theme::size::BODY, false, true),
         tracks: tracks_pill_w(measure),
         playlist: CD,
         show: CD,
-        alt: alt_pill_w(measure),
+        alt: pill_w(measure, alt_lbl, theme::size::BODY, false, online_in_lib.is_none()),
         disc: [CD; DISC_SLOTS],
         open: unfurl,
     };
     let (controls, n) = hero_ctls(set);
     if set.playlist {
-        let label = nj_platform::i18n::msg::jellyfin_playlist_add_c();
+        let label = online_in_lib.map_or_else(
+            nj_platform::i18n::msg::jellyfin_playlist_add_c,
+            online_download_label,
+        );
         let full = pill_w(measure, label, theme::size::BODY, true, false);
         let last = hero_btn_rect_at(set, n - 1, 0.0, widths);
         if last.x + last.w + full - CD <= FACTS_R {
@@ -661,6 +698,7 @@ pub(crate) fn compact_label(measure: &dyn Measure, room: f32, label: &CStr) -> s
 /// disc opens to its label while a key has the focus on it, as [`disc_verb`]'s do in an ordinary row;
 /// the pointer opens none (`DetailScreen::pointer_focus`). While the focus moves from one to the next
 /// both are partly open, and together they get the room that is there.
+#[cfg(test)]
 pub(crate) fn compact_widths(
     measure: &dyn Measure,
     set: HeroSet,
@@ -668,12 +706,23 @@ pub(crate) fn compact_widths(
     named_show: bool,
     starred: bool,
 ) -> HeroWidths {
+    compact_widths_ex(measure, set, unfurl, named_show, starred, None)
+}
+
+pub(crate) fn compact_widths_ex(
+    measure: &dyn Measure,
+    set: HeroSet,
+    unfurl: [f32; DISC_SLOTS],
+    named_show: bool,
+    starred: bool,
+    online_in_lib: Option<bool>,
+) -> HeroWidths {
     let mut widths = compact_rest(measure, set);
     let room = compact_room(measure, set);
     let (controls, n) = hero_ctls(set);
     let mut labels = [0.0; DISC_SLOTS];
     for &ctl in &controls[..n] {
-        if let Some((slot, label)) = compact_verb(ctl, named_show, starred) {
+        if let Some((slot, label)) = compact_verb_ex(ctl, named_show, starred, online_in_lib) {
             labels[slot] = measure.width(&compact_label(measure, room, label), theme::size::BODY, true);
         }
     }
@@ -811,6 +860,20 @@ const FACTS_BITS: usize = 8;
 fn play_mode_bits(d: &Detail, after: bool) -> ([Bit; FACTS_BITS], usize) {
     let mut bits = [Bit::Air(0.0); FACTS_BITS];
     let mut n = 0;
+    if d.is_online() {
+        if after {
+            bits[n] = Bit::Sep(theme::space::MD);
+            n += 1;
+        }
+        let lbl = if d.online.as_ref().is_some_and(|o| o.in_watchlist) {
+            c"Videolibarr \u{b7} В библиотеке"
+        } else {
+            c"Videolibarr \u{b7} Онлайн"
+        };
+        bits[n] = Bit::Word(lbl, crate::ui::detail_layout::FACTS_INK, 0);
+        n += 1;
+        return (bits, n);
+    }
     let Some(preview) = crate::route::playback_preview(d) else {
         return (bits, 0);
     };

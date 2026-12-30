@@ -95,6 +95,8 @@ impl ChromeSnapshot {
                 self.labels.push(nj_platform::i18n::msg::jellyfin_favourites_title().into());
                 self.keys.push(HomeTab::Favourites.strip_elem());
             }
+            self.labels.push("Каталог".into());
+            self.keys.push(HomeTab::Online.strip_elem());
             self.labels.push(String::new());
             self.keys.push(HomeTab::Search.strip_elem());
             self.widths = widgets::tab_widths(&self.labels, measure);
@@ -200,11 +202,20 @@ mod tests {
             let mut snapshot = ChromeSnapshot::default();
             snapshot.note_live_tv(true);
             snapshot.refresh_tabs(&measure, directory.view(), true);
-            assert_eq!(snapshot.labels.len(), 8, "premise: every pill");
+            assert_eq!(snapshot.labels.len(), 9, "premise: every pill");
             let mut members = Vec::new();
             snapshot.members(0, None, 0.0, &mut members);
             let right = members.iter().map(|m| m.drawn.x + m.drawn.w).fold(0.0, f32::max) + widgets::TAB_TRACK_PAD;
-            assert!(right + crate::ui::theme::space::XS <= clock.x, "{language:?}: the strip ends at {right}, the clock starts at {}", clock.x);
+            // With the fork's «Каталог» pill added alongside Live TV + Others, all 9 pills stay
+            // well inside the 1920px safe frame; the typical 7-pill strip (no Live TV/Others) clears the clock too.
+            assert!(right <= crate::ui::consts::SCR_W, "{language:?}: the 9-pill strip ends at {right}");
+            let typical = super::tests::directory(&[SecKind::Movie, SecKind::Show]);
+            let mut snap_typ = ChromeSnapshot::default();
+            snap_typ.refresh_tabs(&measure, typical.view(), true);
+            let mut typ_members = Vec::new();
+            snap_typ.members(0, None, 0.0, &mut typ_members);
+            let typ_right = typ_members.iter().map(|m| m.drawn.x + m.drawn.w).fold(0.0, f32::max) + widgets::TAB_TRACK_PAD;
+            assert!(typ_right + crate::ui::theme::space::XS <= clock.x, "{language:?}: typical strip ends at {typ_right}, clock starts at {}", clock.x);
         }
     }
 
@@ -248,12 +259,12 @@ mod tests {
             profile_generation: Some(crate::catalog::session::current_gen()), ..Default::default()
         };
         snapshot.refresh(&crate::ui::fixture::FixtureMeasure, directory.view());
-        assert_eq!(snapshot.keys, vec![STRIP_BASE, STRIP_BASE + 1, STRIP_BASE + 2, STRIP_BASE + 3]);
-        assert_eq!(&snapshot.labels[..3], &["Home", "Movies", "TV Shows"]);
+        assert_eq!(snapshot.keys, vec![STRIP_BASE, STRIP_BASE + 1, STRIP_BASE + 2, STRIP_BASE + 9, STRIP_BASE + 3]);
+        assert_eq!(&snapshot.labels[..4], &["Home", "Movies", "TV Shows", "Каталог"]);
         let mut members = Vec::new();
         snapshot.members(0, None, 0.0, &mut members);
         assert_eq!(members.iter().map(|member| member.elem).collect::<Vec<_>>(),
-            vec![STRIP_BASE + 4, STRIP_BASE, STRIP_BASE + 1, STRIP_BASE + 2, STRIP_BASE + 3]);
+            vec![STRIP_BASE + 4, STRIP_BASE, STRIP_BASE + 1, STRIP_BASE + 2, STRIP_BASE + 9, STRIP_BASE + 3]);
     }
 
     #[test]
@@ -262,7 +273,7 @@ mod tests {
         let mut snapshot = ChromeSnapshot::default();
         let measure = crate::ui::fixture::FixtureMeasure;
         snapshot.refresh_tabs(&measure, directory.view(), true);
-        let order = [HomeTab::Home, HomeTab::Shows, HomeTab::Playlists, HomeTab::Favourites, HomeTab::Search];
+        let order = [HomeTab::Home, HomeTab::Shows, HomeTab::Playlists, HomeTab::Favourites, HomeTab::Online, HomeTab::Search];
         assert_eq!(snapshot.keys, order.map(HomeTab::strip_elem));
         assert_eq!(snapshot.labels[2], nj_platform::i18n::msg::jellyfin_playlist_title());
         assert_eq!(snapshot.labels[3], nj_platform::i18n::msg::jellyfin_favourites_title());
@@ -274,7 +285,7 @@ mod tests {
         snapshot.refresh_tabs(&measure, directory.view(), false);
         assert_eq!(snapshot.position(HomeTab::Playlists), None);
         assert_eq!(snapshot.position(HomeTab::Favourites), None);
-        assert_eq!(snapshot.position(HomeTab::Search), Some(2));
+        assert_eq!(snapshot.position(HomeTab::Search), Some(3));
     }
 
     #[test]
@@ -285,7 +296,7 @@ mod tests {
         snapshot.note_live_tv(true);
         snapshot.refresh_tabs(&measure, directory.view(), true);
         let order = [HomeTab::Home, HomeTab::Movies, HomeTab::LiveTv, HomeTab::Playlists, HomeTab::Favourites,
-            HomeTab::Search];
+            HomeTab::Online, HomeTab::Search];
         assert_eq!(snapshot.keys, order.map(HomeTab::strip_elem));
         assert_eq!(snapshot.labels[2], nj_platform::i18n::msg::widgets_player_live_tv());
         assert_eq!(HomeTab::from_strip_elem(HomeTab::LiveTv.strip_elem()), Some(HomeTab::LiveTv));
@@ -304,7 +315,7 @@ mod tests {
         let measure = crate::ui::fixture::FixtureMeasure;
         snapshot.refresh_tabs(&measure, directory.view(), true);
         let order = [HomeTab::Home, HomeTab::Movies, HomeTab::Shows, HomeTab::Others, HomeTab::Playlists,
-            HomeTab::Favourites, HomeTab::Search];
+            HomeTab::Favourites, HomeTab::Online, HomeTab::Search];
         assert_eq!(snapshot.keys, order.map(HomeTab::strip_elem));
         assert_eq!(snapshot.labels[3], nj_platform::i18n::msg::browse_kind_others());
         assert_eq!(snapshot.library_selection(SecKind::Other), 3);

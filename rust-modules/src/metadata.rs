@@ -1568,6 +1568,18 @@ impl Parts {
     }
 }
 
+/// Extra Videolibarr metadata carried by an online `Detail` (`sid == online::POSTER_SERVER_ID`).
+/// Kept off the wire when `None` so recorded Plex/Jellyfin `Detail` fixtures round-trip unchanged.
+#[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OnlineDetailMeta {
+    pub(crate) tmdb_id: i64,
+    pub(crate) is_series: bool,
+    pub(crate) title_orig: String,
+    pub(crate) in_watchlist: bool,
+    pub(crate) jellyfin_item_id: Option<String>,
+    pub(crate) status: String,
+}
+
 #[derive(Default, Clone)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Detail {
@@ -1735,9 +1747,44 @@ pub(crate) struct Detail {
     /// switch is out. Empty in a recording from before the field, where it is the current one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) listed: String,
+    /// Videolibarr online catalog metadata (`None` for local Plex/Jellyfin items).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) online: Option<OnlineDetailMeta>,
 }
 
 impl Detail {
+    pub(crate) fn is_online(&self) -> bool {
+        self.online.is_some() || crate::online::is_online_server(self.sid)
+    }
+
+    pub(crate) fn online_card(&self) -> Option<crate::online::OnlineCard> {
+        let meta = self.online.as_ref()?;
+        let kind = if meta.is_series || self.is_show {
+            crate::online::OnlineKind::Series
+        } else {
+            crate::online::OnlineKind::Movie
+        };
+        Some(crate::online::OnlineCard {
+            tmdb_id: meta.tmdb_id,
+            kind,
+            title: if meta.title_orig.is_empty() {
+                self.title.clone()
+            } else {
+                meta.title_orig.clone()
+            },
+            title_ru: self.title.clone(),
+            year: (self.year > 0).then_some(self.year as i32),
+            poster: self.thumb.clone(),
+            backdrop: self.art.clone(),
+            rating: self
+                .ratings
+                .iter()
+                .find(|r| matches!(r.art, RatingArt::Tmdb | RatingArt::Imdb))
+                .map(|r| r.value as f32)
+                .unwrap_or(0.0),
+            overview: self.summary.clone(),
+        })
+    }
     /// Take `parts` from `from`, an earlier or a later answer for the same item.
     fn take(&mut self, parts: Parts, from: Detail) {
         if parts.extras {
@@ -2290,6 +2337,7 @@ fn fetch_detail(sid: crate::catalog::ServerId, rk: &str) -> Option<(Detail, Stri
     let mut d = Detail {
         sid,
         rk: rk.to_string(),
+        online: None,
         // the portable identity — what "Also available" resolves across the other sources
         guid: it.guid.clone(),
         is_show: it.kind == "show",
@@ -3167,8 +3215,264 @@ fn fetch_seasons(sid: crate::catalog::ServerId, rk: &str) -> Option<Vec<Season>>
 /// and no way to ask the tab again. Same rule browse.rs's page fetch carries with its `total < 0`
 /// sentinel ("a wiped-to-empty store here was a review-confirmed bug").
 fn fetch_episodes(sid: crate::catalog::ServerId, season_rk: &str) -> Option<Vec<Episode>> {
+    if crate::online::is_online_server(sid) {
+        return fetch_online_episodes(season_rk);
+    }
     let mc = crate::catalog::client_for(sid)?.children(season_rk)?;
     Some(mc.metadata.iter().map(convert_episode).collect())
+}
+
+static ONLINE_SEASONS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<i64, Vec<crate::online::OnlineSeason>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn online_episode_to_meta(tmdb_id: i64, season_num: i32, e: &crate::online::OnlineEpisode, progress: Option<&crate::online::OnlineProgressEntry>) -> Episode {
+    let ep_resume_ms = progress
+        .filter(|p| p.season == Some(season_num) && p.episode == Some(e.episode) && p.is_in_progress())
+        .map(|p| p.position_ms)
+        .unwrap_or(0);
+    Episode {
+        rk: format!("ep:{tmdb_id}:{season_num}:{}", e.episode),
+        index: i64::from(e.episode),
+        season: i64::from(season_num),
+        title: if e.title.is_empty() {
+            format!("Эпизод {}", e.episode)
+        } else {
+            e.title.clone()
+        },
+        summary: e.overview.clone(),
+        aired: e.air_date.clone(),
+        dur_ms: e.runtime.map(|m| i64::from(m) * 60_000).unwrap_or(0),
+        thumb: e.still.clone(),
+        resume_ms: ep_resume_ms,
+        watched: e.have,
+        part: "online".to_owned(),
+        rating: String::new(),
+        vcodec: String::new(),
+        acodec: String::new(),
+    }
+}
+
+fn fetch_online_episodes(season_rk: &str) -> Option<Vec<Episode>> {
+    // Format: "season:<tmdb_id>:<season_num>"
+    let rest = season_rk.strip_prefix("season:")?;
+    let (id_str, sn_str) = rest.split_once(':')?;
+    let tmdb_id = id_str.parse::<i64>().ok()?;
+    let season_num = sn_str.parse::<i32>().ok()?;
+    let cached = ONLINE_SEASONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tmdb_id)
+        .cloned();
+    let all = match cached {
+        Some(v) => v,
+        None => {
+            let v = crate::online::seasons(tmdb_id).ok()?;
+            ONLINE_SEASONS_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tmdb_id, v.clone());
+            v
+        }
+    };
+    let prog = crate::online::progress::get(&crate::online::format_rk(
+        crate::online::OnlineKind::Series,
+        tmdb_id,
+    ));
+    let season = all.iter().find(|s| s.season == season_num)?;
+    Some(
+        season
+            .episodes
+            .iter()
+            .map(|e| online_episode_to_meta(tmdb_id, season_num, e, prog.as_ref()))
+            .collect(),
+    )
+}
+
+fn online_card_to_related(card: &crate::online::OnlineCard, sid: crate::catalog::ServerId) -> Related {
+    crate::catalog_fetch::PmsMovie {
+        sid,
+        rk: crate::online::format_rk(card.kind, card.tmdb_id),
+        title: card.display_title().to_owned(),
+        year: card.year.unwrap_or(0),
+        thumb: card.poster.clone(),
+        art: card.backdrop.clone(),
+        summary: card.overview.clone(),
+        kind: match card.kind {
+            crate::online::OnlineKind::Movie => 0,
+            crate::online::OnlineKind::Series => 1,
+        },
+        unwatched: true,
+        ..Default::default()
+    }
+}
+
+fn fetch_online_full(
+    sid: crate::catalog::ServerId,
+    rk: &str,
+    season_hint: Option<&OpenSeason>,
+) -> Option<Detail> {
+    let (kind, tmdb_id) = crate::online::parse_rk(rk)?;
+    let (details_res, seasons_opt) = if kind == crate::online::OnlineKind::Series {
+        std::thread::scope(|s| {
+            let sh = nj_base::task::beside(s, "online-seasons", || crate::online::seasons(tmdb_id).ok());
+            (crate::online::details(kind, tmdb_id), sh.finish())
+        })
+    } else {
+        (crate::online::details(kind, tmdb_id), None)
+    };
+    let det = details_res.ok()?;
+    let prog = crate::online::progress::get(rk);
+
+    let mut ratings = Vec::new();
+    if let Some(imdb) = det.imdb_rating.filter(|&r| r > 0.0) {
+        ratings.push(Rating {
+            art: RatingArt::Imdb,
+            value: f64::from(imdb),
+            critic: false,
+        });
+    }
+    if let Some(rt) = det.tomato_rating.filter(|&r| r > 0) {
+        ratings.push(Rating {
+            art: if rt >= 60 {
+                RatingArt::TomatoFresh
+            } else {
+                RatingArt::TomatoRotten
+            },
+            value: f64::from(rt) / 10.0,
+            critic: true,
+        });
+    }
+    if det.vote_average > 0.0 {
+        ratings.push(Rating {
+            art: RatingArt::Tmdb,
+            value: f64::from(det.vote_average),
+            critic: false,
+        });
+    }
+
+    let cast: Vec<Cast> = det
+        .cast
+        .iter()
+        .map(|c| Cast {
+            tag: c.name.clone(),
+            role: c.character.clone(),
+            thumb: c.profile.clone(),
+            id: 0,
+            tag_key: String::new(),
+        })
+        .collect();
+
+    let related: Vec<Related> = det
+        .recommendations
+        .iter()
+        .take(RELATED_MAX)
+        .map(|c| online_card_to_related(c, sid))
+        .collect();
+
+    let mut seasons_meta = Vec::new();
+    let mut episodes_meta = Vec::new();
+    let mut cur_season = 0usize;
+    let mut listed = String::new();
+    let mut on_deck: Option<Episode> = None;
+
+    if let Some(all_seasons) = seasons_opt {
+        ONLINE_SEASONS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tmdb_id, all_seasons.clone());
+        for s in &all_seasons {
+            seasons_meta.push(Season {
+                rk: format!("season:{tmdb_id}:{}", s.season),
+                index: i64::from(s.season),
+                title: s.name.clone(),
+                leaf_count: s.episodes.len() as i64,
+                viewed_leaf_count: s.episodes.iter().filter(|e| e.have).count() as i64,
+            });
+        }
+        // Choose initial season: explicit hint -> saved progress season -> first season.
+        let want_idx = match season_hint {
+            Some(OpenSeason::Number(n)) => seasons_meta.iter().position(|s| s.index == *n),
+            Some(OpenSeason::Key(k)) => seasons_meta.iter().position(|s| s.rk == *k),
+            None => prog
+                .as_ref()
+                .and_then(|p| p.season)
+                .and_then(|sn| seasons_meta.iter().position(|s| s.index == i64::from(sn))),
+        }
+        .unwrap_or(0);
+        if let Some(s) = all_seasons.get(want_idx) {
+            cur_season = want_idx;
+            listed = format!("season:{tmdb_id}:{}", s.season);
+            episodes_meta = s
+                .episodes
+                .iter()
+                .map(|e| online_episode_to_meta(tmdb_id, s.season, e, prog.as_ref()))
+                .collect();
+        }
+        if let Some(ref p) = prog {
+            if p.is_in_progress() {
+                if let (Some(sn), Some(en)) = (p.season, p.episode) {
+                    on_deck = all_seasons
+                        .iter()
+                        .find(|s| s.season == sn)
+                        .and_then(|s| s.episodes.iter().find(|e| e.episode == en))
+                        .map(|e| online_episode_to_meta(tmdb_id, sn, e, Some(p)));
+                }
+            }
+        }
+    }
+
+    let is_show = kind == crate::online::OnlineKind::Series;
+    let dur_ms = det
+        .runtime
+        .map(|m| i64::from(m) * 60_000)
+        .or_else(|| prog.as_ref().map(|p| p.duration_ms).filter(|&d| d > 0))
+        .unwrap_or(0);
+    let resume_ms = if is_show {
+        on_deck.as_ref().map(|e| e.resume_ms).unwrap_or(0)
+    } else {
+        prog.as_ref()
+            .filter(|p| p.is_in_progress())
+            .map(|p| p.position_ms)
+            .unwrap_or(0)
+    };
+    let watched = prog.as_ref().is_some_and(|p| p.watched);
+
+    Some(Detail {
+        sid,
+        rk: rk.to_owned(),
+        guid: format!("tmdb://{}:{tmdb_id}", kind.as_str()),
+        is_show,
+        kind: if is_show { "show" } else { "movie" }.to_owned(),
+        title: det.card.display_title().to_owned(),
+        year: i64::from(det.card.year.unwrap_or(0)),
+        summary: det.card.overview.clone(),
+        tagline: det.tagline.clone(),
+        dur_ms,
+        resume_ms,
+        watched,
+        part: if is_show { String::new() } else { "online".to_owned() },
+        art: det.card.backdrop.clone(),
+        thumb: det.card.poster.clone(),
+        genres: det.genres,
+        cast,
+        seasons: seasons_meta,
+        episodes: episodes_meta,
+        on_deck,
+        cur_season,
+        related,
+        ratings,
+        listed,
+        online: Some(OnlineDetailMeta {
+            tmdb_id,
+            is_series: is_show,
+            title_orig: det.card.title.clone(),
+            in_watchlist: det.in_watchlist,
+            jellyfin_item_id: det.jellyfin_item_id,
+            status: det.status,
+        }),
+        ..Default::default()
+    })
 }
 
 /// One `/children` row → an [`Episode`]. Split out of [`fetch_episodes`] so the wire → model
@@ -3650,6 +3954,9 @@ impl<'a> Filling<'a> {
 /// that way: installing the result is the caller's job, and on the async path that must happen on
 /// the main thread (see the `DETAIL_LANDING`/`land_detail` note).
 fn fetch_full(sid: crate::catalog::ServerId, rk: &str, season: Option<&OpenSeason>, land: &(dyn Fn(Detail) + Sync)) -> Option<Detail> {
+    if crate::online::is_online_server(sid) {
+        return fetch_online_full(sid, rk, season);
+    }
     // The log line's clocks: `item_ms=` is what the viewer waited for the page, `extras_ms=` and
     // `related_ms=` when each row was there, `ms=` the whole fetch — note the framedrop breakdown
     // CANNOT show any of it (fd_pc0 starts after event handling).

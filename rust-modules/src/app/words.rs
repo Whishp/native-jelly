@@ -36,6 +36,7 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
         AppArg::Playlists { item: None, .. } => crate::screens::playlists::NAME,
         AppArg::LiveTv { .. } => crate::screens::livetv::NAME,
         AppArg::Favourites { .. } => crate::screens::favourites::NAME,
+        AppArg::Online => crate::screens::online::NAME,
         AppArg::Player => "player",
         AppArg::Home => "home",
         // Not pages: a surface's word is ` overlay=`, and none of these reaches the page stack's
@@ -55,7 +56,8 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
         | AppArg::TracksPanel(_)
         | AppArg::AboutPanel
         | AppArg::PersonBio
-        | AppArg::CollectionAbout => "",
+        | AppArg::CollectionAbout
+        | AppArg::OnlineReleases(_) => "",
     }
 }
 /// **Every PAGE argument, one per heartbeat word** — the domain [`route_word`] is applied over to DERIVE the
@@ -71,7 +73,7 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
 /// holds one and asks about it. Its two readers are this module's word derivation and
 /// `app::bridge`'s argument tests, which used to keep a second copy of the same list.
 #[cfg(test)]
-pub(crate) fn every_route() -> [AppArg; 13] {
+pub(crate) fn every_route() -> [AppArg; 14] {
     use crate::screens::registry::ContentArg;
     let sid = crate::catalog::ServerId::UNSET;
     [
@@ -89,6 +91,7 @@ pub(crate) fn every_route() -> [AppArg; 13] {
         AppArg::Playlists { sid, item: None },
         AppArg::LiveTv { sid },
         AppArg::Favourites { sid },
+        AppArg::Online,
         AppArg::Player,
     ]
 }
@@ -180,13 +183,14 @@ mod heartbeat_word_tests {
     /// harness could not tell "opened the Home-sources editor" from "opened Settings and did
     /// nothing", so a trigger that silently failed to reach Favourites still produced a scene that
     /// passed, measuring the wrong screen.
-    const FAMILY_INNER: [&str; 6] = [
+    const FAMILY_INNER: [&str; 7] = [
         crate::screens::registry::word::PRIVACY,
         crate::screens::registry::word::LEGAL,
         crate::screens::registry::word::ONBOARD,
         crate::screens::registry::word::PLAYBACK,
         crate::screens::registry::word::AUDIO,
         crate::screens::registry::word::PICKER,
+        crate::screens::online_settings::NAME,
     ];
 
     /// **Every caller holds `nj_base::testlock::serial()` for its whole body**, because deriving

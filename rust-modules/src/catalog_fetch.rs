@@ -176,6 +176,8 @@ pub(crate) struct PmsState {
     /// The retained Browse directory's semantic pin fingerprint as of the last merge. See the
     /// retired `LAST_SECTIONS_GEN` static's doc.
     last_sections_gen: u32,
+    /// Generation of `crate::online::progress` as of the last merge into Continue Watching.
+    last_online_prog_gen: u32,
     /// Moves every time the published catalog is replaced. See the retired `CATALOG_GEN` static's
     /// doc.
     pub(crate) catalog_gen: u32,
@@ -190,6 +192,7 @@ impl Default for PmsState {
             seen_facts: u32::MAX,
             hub_gen: 0,
             last_sections_gen: 0,
+            last_online_prog_gen: 0,
             catalog_gen: 0,
         }
     }
@@ -989,10 +992,64 @@ fn merge_with_scope(srcs: &[Src], scope: &BrowseScope) -> HubBuild {
     let mut row_handle: Vec<&str> = Vec::new();
 
     // ---- 1. the merged deck ----
+    let online_cw: Vec<CwItem> = crate::online::progress::active_entries()
+        .into_iter()
+        .map(|entry| {
+            let is_series = entry.kind == crate::online::OnlineKind::Series;
+            let still = if !entry.still.is_empty() {
+                entry.still.clone()
+            } else {
+                entry.backdrop.clone()
+            };
+            let title = if is_series && !entry.episode_title.is_empty() {
+                entry.episode_title.clone()
+            } else {
+                entry.display_title().to_owned()
+            };
+            let show_title = if is_series {
+                entry.display_title().to_owned()
+            } else {
+                String::new()
+            };
+            CwItem {
+                last_viewed_at: entry.updated_at,
+                m: PmsMovie {
+                    sid: crate::online::POSTER_SERVER_ID,
+                    sec: 0,
+                    title,
+                    initial: None,
+                    year: entry.year.unwrap_or(0),
+                    rating: String::new(),
+                    dur_ns: entry.duration_ms.saturating_mul(1_000_000),
+                    part: String::new(),
+                    thumb: entry.poster,
+                    still,
+                    art: entry.backdrop,
+                    summary: String::new(),
+                    rk: entry.key,
+                    vcodec: String::new(),
+                    acodec: String::new(),
+                    blur: [[0.0; 3]; 4],
+                    has_blur: false,
+                    kind: if is_series { 3 } else { 0 },
+                    resume_ms: entry.position_ms,
+                    show_rk: String::new(),
+                    season_index: entry.season.unwrap_or(0),
+                    show_title,
+                    ep_index: entry.episode.unwrap_or(0),
+                    unwatched: false,
+                    watched: false,
+                    aired: String::new(),
+                    child_count: 0,
+                },
+            }
+        })
+        .collect();
     let mut cw: Vec<(&str, &CwItem)> = live
         .iter()
         .flat_map(|(h, b)| b.cw.iter().map(move |c| (*h, c)))
         .filter(|(_, c)| item_pinned(pins, &c.m))
+        .chain(online_cw.iter().map(|c| ("", c)))
         .collect();
     // stable: equal timestamps keep source order, so the owned server wins a tie
     cw.sort_by(|a, b| b.1.last_viewed_at.cmp(&a.1.last_viewed_at));
@@ -2019,7 +2076,12 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
     // beyond the rebuilt catalog. Cheap enough to run on a generation change rather than to try to
     // predict which changes matter.
     let scope_moved = browse_scope_moved(state, scope);
-    let build = (dirty || scope_moved).then(|| merge_with_scope(&srcs, scope));
+    let online_prog_gen = crate::online::progress::generation();
+    let online_moved = state.last_online_prog_gen != online_prog_gen;
+    if online_moved {
+        state.last_online_prog_gen = online_prog_gen;
+    }
+    let build = (dirty || scope_moved || online_moved).then(|| merge_with_scope(&srcs, scope));
     state.srcs = srcs;
     if any_landed {
         // A landing that COMMITS repaints from inside `commit`; this is the one that does not —

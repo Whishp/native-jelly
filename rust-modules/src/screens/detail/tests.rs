@@ -108,6 +108,8 @@ fn bare(_guard: &nj_base::testlock::Serial, sid: ServerId, rk: &str) -> DetailSc
         preview_started_for: None,
         preview_had_picture: false,
         trailer_ctl: trailer::Transport::IDLE,
+        online_grab_rx: None,
+        online_in_lib: false,
         drawn_flow: std::cell::Cell::new(None),
         open_at: None, away: true,
         scroll: Spring::at(0.0),

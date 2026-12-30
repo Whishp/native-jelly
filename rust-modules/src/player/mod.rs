@@ -64,6 +64,25 @@ pub(crate) use shared::HlsClockFenceError;
 /// one rect of an image-subtitle display set — the demuxer builds them, the HUD draws them
 pub(crate) use shared::SubRect;
 pub(crate) use crate::metadata::track_names::TrackNames;
+pub(crate) use shared::DiscoveredTracks;
+
+/// Publish FFmpeg-discovered container audio & subtitle streams for direct external playback.
+pub(crate) fn publish_discovered_tracks(tracks: DiscoveredTracks) {
+    *SHARED
+        .discovered_tracks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(tracks);
+    nj_machine::idle::invalidate();
+}
+
+/// Take any newly discovered FFmpeg container tracks (main-thread consumer for external streams).
+pub(crate) fn take_discovered_tracks() -> Option<DiscoveredTracks> {
+    SHARED
+        .discovered_tracks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
 pub(crate) use shared::UserPauseCursor;
 use shared::{
     HlsPauseCompletion, HlsPlayCompletion, HlsUserPause, HlsUserResume, Shared, SubBitmap,

@@ -71,6 +71,8 @@ fn body(entry: EntryId, rk: &str) -> DetailScreen {
         preview_started_for: None,
         preview_had_picture: false,
         trailer_ctl: super::trailer::Transport::IDLE,
+        online_grab_rx: None,
+        online_in_lib: false,
         drawn_flow: std::cell::Cell::new(None),
         open_at: None, away: true, scroll: Spring::at(0.0),
         scroll_target: 0.0, free: false, episodes: CardRow::new(), episode_lifts: RowLifts::new(), strip_h: std::cell::Cell::new(None), tab_scroll: Spring::at(0.0),

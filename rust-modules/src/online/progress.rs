@@ -132,6 +132,9 @@ pub(crate) fn record(mut entry: OnlineProgressEntry) {
             if entry.backdrop.is_empty() {
                 entry.backdrop = prev.backdrop.clone();
             }
+            if entry.overview.is_empty() {
+                entry.overview = prev.overview.clone();
+            }
             if entry.torrent_hash.is_empty() {
                 entry.torrent_hash = prev.torrent_hash.clone();
             }
@@ -186,31 +189,80 @@ pub(crate) fn remove(rk: &str) {
 }
 
 /// Fetch server progress list off-thread and merge newer entries into the local store.
+/// Also lazily backfills missing synopses (`overview`) for active Continue Watching items
+/// (both local and synced) so Home's Hero billboard always displays a full description.
 pub(crate) fn spawn_refresh_from_server() {
     let _ = nj_base::task::spawn_small("online-prog-sync", || {
-        let Ok(remote) = api::fetch_progress(true) else {
-            return;
-        };
-        let mut changed = false;
-        let snapshot = {
-            let mut g = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
-            for item in remote {
-                let replace = g
-                    .entries
-                    .get(&item.key)
-                    .is_none_or(|cur| item.updated_at > cur.updated_at || cur != &item && item.updated_at >= cur.updated_at);
-                if replace {
-                    g.entries.insert(item.key.clone(), item);
-                    changed = true;
+        match api::fetch_progress(true) {
+            Ok(remote) => {
+                let mut changed = false;
+                let snapshot = {
+                    let mut g = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+                    for mut item in remote {
+                        if let Some(prev) = g.entries.get(&item.key) {
+                            if item.overview.is_empty() && !prev.overview.is_empty() {
+                                item.overview = prev.overview.clone();
+                            }
+                        }
+                        let replace = g.entries.get(&item.key).is_none_or(|cur| {
+                            item.updated_at > cur.updated_at
+                                || (cur != &item && item.updated_at >= cur.updated_at)
+                        });
+                        if replace {
+                            g.entries.insert(item.key.clone(), item);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        g.gen = g.gen.wrapping_add(1).max(1);
+                    }
+                    g.entries.clone()
+                };
+                if changed {
+                    persist_entries(&snapshot);
+                    nj_machine::idle::invalidate();
                 }
             }
-            if changed {
-                g.gen = g.gen.wrapping_add(1).max(1);
+            Err(e) => {
+                nj_base::eventlog::log(&format!("online: progress sync failed: {e:?}"));
             }
-            g.entries.clone()
+        }
+
+        // Phase 2: backfill missing overview for any active Continue Watching entries (at most 6).
+        let need_overview: Vec<(String, super::models::OnlineKind, i64)> = {
+            let g = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+            g.entries
+                .values()
+                .filter(|e| e.is_in_progress() && e.overview.is_empty())
+                .take(6)
+                .map(|e| (e.key.clone(), e.kind, e.tmdb_id))
+                .collect()
         };
-        if changed {
+        for (key, kind, tmdb_id) in need_overview {
+            let Ok(det) = api::details(kind, tmdb_id) else {
+                continue;
+            };
+            if det.card.overview.is_empty() {
+                continue;
+            }
+            let (updated_entry, snapshot) = {
+                let mut g = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = g.entries.get_mut(&key) else {
+                    continue;
+                };
+                entry.overview = det.card.overview;
+                if entry.backdrop.is_empty() {
+                    entry.backdrop = det.card.backdrop;
+                }
+                if entry.poster.is_empty() {
+                    entry.poster = det.card.poster;
+                }
+                let cloned = entry.clone();
+                g.gen = g.gen.wrapping_add(1).max(1);
+                (cloned, g.entries.clone())
+            };
             persist_entries(&snapshot);
+            let _ = api::put_progress(&updated_entry);
             nj_machine::idle::invalidate();
         }
     });

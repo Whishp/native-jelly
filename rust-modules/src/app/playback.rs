@@ -162,6 +162,16 @@ pub(crate) fn retry_failed_playback(
         .max(crate::route::unpresented_resume_ns(ps))
         .max(0);
     crate::player::stop_bufferfeed(ps, pa);
+    if crate::route::is_direct_external(ps) {
+        if resume_ns > 0 {
+            let _ = crate::player::resume_at(ps, resume_ns);
+        }
+        let ok = crate::player::start_bufferfeed(ps, pa);
+        if ok {
+            nj_machine::idle::invalidate();
+        }
+        return ok;
+    }
     if crate::route::retry_current_play(ps, meta, resume_ns, direct_play) {
         nj_machine::idle::invalidate();
         true

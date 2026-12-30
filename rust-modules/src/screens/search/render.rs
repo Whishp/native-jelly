@@ -418,6 +418,8 @@ pub(super) fn tile<H: SearchLike>(
         Item::Media(media) if model.kind != Kind::Episode => media.resume_frac(),
         _ => None,
     };
+    let in_library = matches!(model.kind, Kind::OnlineMovie | Kind::OnlineShow)
+        && item_in_local_library(view.shelves(), model.kind, item);
     if focused {
         let sid = match item {
             Item::Media(media) => media.sid,
@@ -430,7 +432,14 @@ pub(super) fn tile<H: SearchLike>(
             .iter()
             .find(|source| source.sid == sid && !source.household)
             .map_or("", |source| source.handle.as_str());
-        let fact = subtitle(model.kind, item, handle);
+        let mut fact = subtitle(model.kind, item, handle);
+        if in_library {
+            if fact.is_empty() {
+                fact = "В библиотеке".to_owned();
+            } else {
+                fact.push_str(" \u{b7} В библиотеке");
+            }
+        }
         card_row::draw_focused(
             p,
             art,
@@ -445,6 +454,21 @@ pub(super) fn tile<H: SearchLike>(
         );
     } else {
         card_row::draw_tile(p, art, rect, scale, &style, resume);
+    }
+    if in_library {
+        let lbl = c"В библиотеке";
+        let pad_x = 10.0 * scale;
+        let tw = f.cx.measure.width(lbl, theme::size::CAPTION, true);
+        let bh = 28.0 * scale;
+        let bw = (tw + pad_x * 2.0).min(rect.w - 16.0 * scale);
+        let bx = rect.x + 10.0 * scale;
+        let by = rect.y + 10.0 * scale;
+        p.rrect(Rect::new(bx, by, bw, bh), bh * 0.5, bh * 0.5, [0.06, 0.08, 0.10, 0.84]);
+        Label::new(lbl.as_ptr(), theme::size::CAPTION, theme::TEXT_PRIMARY)
+            .bold()
+            .h(HAlign::Center)
+            .v(VAlign::Middle)
+            .draw(p, Rect::new(bx, by, bw, bh));
     }
     if let (Kind::Episode, Item::Media(media)) = (model.kind, item) {
         crate::ui::widgets::still_overlay(p, &tile_facts::of(media), rect, style.tile_radius(rect, scale), false, f.measure);
@@ -622,6 +646,37 @@ fn heading_flow(
         dx += run(count, dx, theme::size::BODY, 0, theme::TEXT_TERTIARY);
     }
     dx
+}
+
+fn item_in_local_library(shelves: &[crate::search::Shelf], kind: Kind, item: &Item) -> bool {
+    let Item::Media(media) = item else {
+        return false;
+    };
+    if media.part == "in_library" {
+        return true;
+    }
+    let local_kind = match kind {
+        Kind::OnlineMovie => Kind::Movie,
+        Kind::OnlineShow => Kind::Show,
+        _ => return false,
+    };
+    let needle = media.title.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    shelves.iter().any(|s| {
+        s.kind == local_kind
+            && s.items.iter().any(|it| match it {
+                Item::Media(local) => {
+                    let same_title = local.title.trim().to_lowercase() == needle;
+                    let year_ok = media.year <= 0
+                        || local.year <= 0
+                        || (media.year - local.year).abs() <= 1;
+                    same_title && year_ok
+                }
+                _ => false,
+            })
+    })
 }
 
 fn subtitle(kind: Kind, item: &Item, handle: &str) -> String {

@@ -1601,6 +1601,13 @@ impl Bridge {
                     nj_machine::idle::invalidate();
                 });
             }
+            OnlineCmd::LoadShelfPage { source, key, page, reply } => {
+                nj_base::task::spawn_small("online-shelf-page", move || {
+                    let res = crate::online::shelf_page(source, &key, page);
+                    let _ = reply.send(res);
+                    nj_machine::idle::invalidate();
+                });
+            }
             OnlineCmd::SearchReleases { card, season, episode, reply } => {
                 nj_base::task::spawn_small("online-releases", move || {
                     let res = crate::online::search_releases(&card, season, episode);

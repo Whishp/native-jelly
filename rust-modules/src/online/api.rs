@@ -170,26 +170,38 @@ pub(crate) fn status(cfg_override: Option<&OnlineConfig>) -> Result<StreamStatus
     })
 }
 
+fn shelf_specs(source: OnlineSource) -> &'static [(&'static str, &'static str, &'static str, Option<OnlineKind>)] {
+    match source {
+        OnlineSource::Tmdb => &[
+            ("trending", "В тренде", "/api/catalog/section/trending?kind=all&period=week", None),
+            ("now_playing", "Сейчас в кино", "/api/catalog/section/now_playing?kind=movie", Some(OnlineKind::Movie)),
+            ("popular_movies", "Популярные фильмы", "/api/catalog/section/popular_movies?kind=movie", Some(OnlineKind::Movie)),
+            ("popular_series", "Популярные сериалы", "/api/catalog/section/popular_series?kind=series", Some(OnlineKind::Series)),
+        ],
+        OnlineSource::Cub => &[
+            ("cub_now", "Сейчас смотрят (CUB)", "/api/catalog/cub/section/now_playing", None),
+            ("cub_latest", "Новинки (CUB)", "/api/catalog/cub/section/latest", None),
+            ("cub_fire", "Популярное · Огонь (CUB)", "/api/catalog/cub/section/fire", Some(OnlineKind::Movie)),
+            ("cub_uhd", "В 4K качестве (CUB)", "/api/catalog/cub/section/uhd", Some(OnlineKind::Movie)),
+            ("cub_top_movies", "Топ 100 фильмов (CUB)", "/api/catalog/cub/section/top_movies", Some(OnlineKind::Movie)),
+            ("cub_top_tv", "Топ 100 сериалов (CUB)", "/api/catalog/cub/section/top_tv", Some(OnlineKind::Series)),
+        ],
+    }
+}
+
+fn shelf_has_more(v: &Value, page: u32, count: usize) -> bool {
+    if let Some(hm) = v.get("has_more").and_then(Value::as_bool) {
+        return hm;
+    }
+    if let Some(tp) = v.get("total_pages").and_then(Value::as_u64) {
+        return u64::from(page) < tp;
+    }
+    count >= 16
+}
+
 /// Fetch the main Online tab shelves (Lampa-style TMDB or CUB / cub.red rows).
 pub(crate) fn home_shelves(source: OnlineSource) -> Result<Vec<OnlineShelf>, ApiError> {
-    let tmdb_specs: &[(&str, &str, &str, Option<OnlineKind>)] = &[
-        ("trending", "В тренде", "/api/catalog/section/trending?kind=all&period=week", None),
-        ("now_playing", "Сейчас в кино", "/api/catalog/section/now_playing?kind=movie", Some(OnlineKind::Movie)),
-        ("popular_movies", "Популярные фильмы", "/api/catalog/section/popular_movies?kind=movie", Some(OnlineKind::Movie)),
-        ("popular_series", "Популярные сериалы", "/api/catalog/section/popular_series?kind=series", Some(OnlineKind::Series)),
-    ];
-    let cub_specs: &[(&str, &str, &str, Option<OnlineKind>)] = &[
-        ("cub_now", "Сейчас смотрят (CUB)", "/api/catalog/cub/section/now_playing", None),
-        ("cub_latest", "Новинки (CUB)", "/api/catalog/cub/section/latest", None),
-        ("cub_fire", "Популярное · Огонь (CUB)", "/api/catalog/cub/section/fire", Some(OnlineKind::Movie)),
-        ("cub_uhd", "В 4K качестве (CUB)", "/api/catalog/cub/section/uhd", Some(OnlineKind::Movie)),
-        ("cub_top_movies", "Топ 100 фильмов (CUB)", "/api/catalog/cub/section/top_movies", Some(OnlineKind::Movie)),
-        ("cub_top_tv", "Топ 100 сериалов (CUB)", "/api/catalog/cub/section/top_tv", Some(OnlineKind::Series)),
-    ];
-    let specs = match source {
-        OnlineSource::Tmdb => tmdb_specs,
-        OnlineSource::Cub => cub_specs,
-    };
+    let specs = shelf_specs(source);
     let mut shelves = Vec::new();
     let mut last_err: Option<ApiError> = None;
     for &(key, title, path, default_kind) in specs {
@@ -205,10 +217,12 @@ pub(crate) fn home_shelves(source: OnlineSource) -> Result<Vec<OnlineShelf>, Api
                     })
                     .unwrap_or_default();
                 if !items.is_empty() {
+                    let has_more = shelf_has_more(&v, 1, items.len());
                     shelves.push(OnlineShelf {
                         key: key.to_owned(),
                         title: title.to_owned(),
                         items,
+                        has_more,
                     });
                 }
             }
@@ -224,6 +238,33 @@ pub(crate) fn home_shelves(source: OnlineSource) -> Result<Vec<OnlineShelf>, Api
         }
     }
     Ok(shelves)
+}
+
+/// Fetch the next page (`page >= 2`) of a single Catalog shelf ("Показать ещё").
+pub(crate) fn shelf_page(
+    source: OnlineSource,
+    key: &str,
+    page: u32,
+) -> Result<(Vec<OnlineCard>, bool), ApiError> {
+    let Some(&(_, _, base_path, default_kind)) =
+        shelf_specs(source).iter().find(|&&(k, _, _, _)| k == key)
+    else {
+        return Ok((Vec::new(), false));
+    };
+    let sep = if base_path.contains('?') { '&' } else { '?' };
+    let path = format!("{base_path}{sep}page={}", page.max(1));
+    let v = get_json(&path, None)?;
+    let items: Vec<OnlineCard> = v
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|it| OnlineCard::from_json(it, default_kind))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_more = !items.is_empty() && shelf_has_more(&v, page.max(1), items.len());
+    Ok((items, has_more))
 }
 
 /// `GET /api/catalog/search?q=...&kind=all`
@@ -571,6 +612,7 @@ pub(crate) fn put_progress(entry: &OnlineProgressEntry) -> Result<(), ApiError> 
         "year": entry.year,
         "poster": if entry.poster.is_empty() { Value::Null } else { Value::String(entry.poster.clone()) },
         "backdrop": if entry.backdrop.is_empty() { Value::Null } else { Value::String(entry.backdrop.clone()) },
+        "overview": if entry.overview.is_empty() { Value::Null } else { Value::String(entry.overview.clone()) },
         "season": entry.season,
         "episode": entry.episode,
         "episode_title": if entry.episode_title.is_empty() { Value::Null } else { Value::String(entry.episode_title.clone()) },

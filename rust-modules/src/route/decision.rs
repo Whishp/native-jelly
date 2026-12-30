@@ -5007,6 +5007,7 @@ pub(crate) fn save_online_progress(ps: &PlaybackSession, pos_ns: i64, dur_ns: i6
         year: meta.year,
         poster: meta.poster.clone(),
         backdrop: meta.backdrop.clone(),
+        overview: meta.overview.clone(),
         season: meta.season,
         episode: meta.episode,
         episode_title: meta.episode_title.clone(),
@@ -7064,7 +7065,7 @@ pub(crate) fn persist_subtitle_offset(ps: &PlaybackSession, offset_ms: i64) {
 /// selection and generation-bound resume point.  Returning `false` is honest for URL/dev-trigger
 /// playback, which never entered the Plex request funnel and therefore has no item to resolve.
 pub(crate) fn can_retry_current_play(ps: &PlaybackSession) -> bool {
-    ps.request.is_some()
+    ps.request.is_some() || (ps.direct_external && !ps.url.is_empty())
 }
 
 /// Resume target not yet proven by a presented frame.  A refused retry keeps this so the next

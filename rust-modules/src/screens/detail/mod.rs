@@ -3683,8 +3683,21 @@ impl DetailScreen {
                 self.pending_season = Some(i);
                 self.season_settle = season::SETTLE_S;
             }
-            Some(Located::Episode(i, _)) if self.online() => {
+            Some(Located::Episode(i, episodes::Row::Still)) if self.online() => {
                 self.play_episode_at(i, false, fx, meta);
+            }
+            Some(Located::Episode(i, episodes::Row::Text)) if self.online() => {
+                if let Some(ep) = self.detail(meta).and_then(|d| d.episodes.get(i)) {
+                    if !ep.rk.is_empty() {
+                        self.content(
+                            fx,
+                            ContentReq::Push(ContentArg::Detail {
+                                sid: self.sid,
+                                rk: ep.rk.clone(),
+                            }),
+                        );
+                    }
+                }
             }
             Some(Located::Episode(_, _)) => {
                 let action = self
@@ -3853,18 +3866,34 @@ impl DetailScreen {
                         let jf_sid = crate::catalog::server_ids()
                             .into_iter()
                             .find(|&sid| crate::catalog::client_for(sid).is_some_and(|c| c.jf().is_some()));
-                        if let (Some(sid), Some(rk)) = (jf_sid, jf_id) {
-                            self.content(fx, ContentReq::Push(ContentArg::Detail { sid, rk }));
+                        if let (Some(sid), Some(jf_guid)) = (jf_sid, jf_id) {
+                            let rk = crate::jf::ids::rating_key(&jf_guid);
+                            if !rk.is_empty() {
+                                self.content(fx, ContentReq::Push(ContentArg::Detail { sid, rk }));
+                            }
                         }
                     } else if ctl == hero::HeroCtl::Version {
-                        let season = self.detail(meta).and_then(|d| {
-                            d.is_show.then(|| {
-                                d.seasons
-                                    .get(d.cur_season)
-                                    .map(|s| s.index as i32)
-                                    .filter(|&n| n > 0)
-                            })?
-                        });
+                        let (season, episode) = self
+                            .detail(meta)
+                            .map(|d| {
+                                if d.kind == "episode" {
+                                    (
+                                        (d.season > 0).then_some(d.season as i32),
+                                        (d.index > 0).then_some(d.index as i32),
+                                    )
+                                } else if d.is_show {
+                                    (
+                                        d.seasons
+                                            .get(d.cur_season)
+                                            .map(|s| s.index as i32)
+                                            .filter(|&n| n > 0),
+                                        None,
+                                    )
+                                } else {
+                                    (None, None)
+                                }
+                            })
+                            .unwrap_or((None, None));
                         let resume_ms = self
                             .detail(meta)
                             .map(|d| hero::hero_resume_ns(d) / 1_000_000)
@@ -3873,7 +3902,7 @@ impl DetailScreen {
                             fx,
                             ContentReq::Panel(ContentPanel::OnlineReleases {
                                 season,
-                                episode: None,
+                                episode,
                                 auto_play: false,
                                 resume_ms,
                             }),
@@ -3912,6 +3941,7 @@ impl DetailScreen {
                                 year: card.year,
                                 poster: card.poster,
                                 backdrop: card.backdrop,
+                                overview: d.summary.clone(),
                                 position_ms: if watched { d.dur_ms } else { 0 },
                                 duration_ms: d.dur_ms,
                                 watched,
@@ -3957,7 +3987,14 @@ impl DetailScreen {
     fn play_hero<H: ContentLike>(&mut self, from_start: bool, fx: &mut Effects<'_, H>, meta: crate::metadata::MetadataView<'_>) -> bool {
         let Some(d) = self.detail(meta) else { return false };
         if d.is_online() {
-            let (season, episode, ep_title, ep_still) = if d.is_show {
+            let (season, episode, ep_title, ep_still) = if d.kind == "episode" {
+                (
+                    (d.season > 0).then_some(d.season as i32),
+                    (d.index > 0).then_some(d.index as i32),
+                    d.title.clone(),
+                    d.thumb.clone(),
+                )
+            } else if d.is_show {
                 let ep = hero::hero_episode(d).or_else(|| d.episodes.first());
                 match ep {
                     Some(e) => (
@@ -3976,14 +4013,20 @@ impl DetailScreen {
             } else {
                 (None, None, String::new(), String::new())
             };
+            let prog_key = if d.kind == "episode" && !d.show_rk.is_empty() {
+                d.show_rk.clone()
+            } else {
+                d.rk.clone()
+            };
             let resume_ms = if from_start {
                 0
             } else {
                 hero::hero_resume_ns(d) / 1_000_000
             };
             // Instant resume if we already have a cached TorrServer stream URL for this exact movie/episode!
-            if let Some(prog) = crate::online::progress::get(&d.rk) {
-                let same_target = !d.is_show || (prog.season == season && prog.episode == episode);
+            if let Some(prog) = crate::online::progress::get(&prog_key) {
+                let same_target = (!d.is_show && d.kind != "episode")
+                    || (prog.season == season && prog.episode == episode);
                 if same_target && !prog.stream_url.is_empty() {
                     let decl = serde_json::from_str::<serde_json::Value>(&prog.release_json)
                         .ok()
@@ -4003,7 +4046,7 @@ impl DetailScreen {
                     };
                     let card = d.online_card().unwrap_or_default();
                     let meta_play = crate::online::OnlinePlayMeta {
-                        key: d.rk.clone(),
+                        key: prog_key,
                         kind: card.kind,
                         tmdb_id: card.tmdb_id,
                         title: card.title,
@@ -4011,6 +4054,7 @@ impl DetailScreen {
                         year: card.year,
                         poster: card.poster,
                         backdrop: card.backdrop,
+                        overview: if !d.summary.is_empty() { d.summary.clone() } else { prog.overview },
                         season,
                         episode,
                         episode_title: ep_title,
@@ -4022,10 +4066,15 @@ impl DetailScreen {
                         release_title: prog.release_title,
                         release_json: prog.release_json,
                     };
+                    let play_title = if d.kind == "episode" && !d.show_title.is_empty() {
+                        d.show_title.clone()
+                    } else {
+                        d.title.clone()
+                    };
                     self.content(
                         fx,
                         ContentReq::PlayOnline {
-                            title: d.title.clone(),
+                            title: play_title,
                             ctx,
                             url: prog.stream_url,
                             decl,

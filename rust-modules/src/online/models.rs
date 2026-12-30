@@ -85,6 +85,7 @@ pub(crate) struct OnlineCard {
     pub backdrop: String,
     pub rating: f32,
     pub overview: String,
+    pub in_library: bool,
 }
 
 impl Default for OnlineKind {
@@ -148,6 +149,7 @@ impl OnlineCard {
             backdrop,
             rating,
             overview,
+            in_library: v.get("in_library").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 }
@@ -157,6 +159,7 @@ pub(crate) struct OnlineShelf {
     pub key: String,
     pub title: String,
     pub items: Vec<OnlineCard>,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -462,13 +465,20 @@ impl OnlineRelease {
     }
 
     pub(crate) fn hdr_badge(&self) -> String {
-        self.short_hdr()
+        let hdr = self.short_hdr();
+        if hdr.is_empty() {
+            "SDR".to_owned()
+        } else {
+            hdr
+        }
     }
 
     pub(crate) fn size_label(&self) -> String {
         self.fmt_size_short().unwrap_or_default()
     }
 
+    /// Clean voiceover / audio description for a release row — strips technical video/source/HDR/resolution
+    /// tokens (which already live in the right-hand badges `[WEB-DL] [4K] [DV]` / `[SDR]`).
     pub(crate) fn voices_line(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         let dub_tag = rutor_dub_tag(&self.title);
@@ -476,43 +486,33 @@ impl OnlineRelease {
             if let Some(tag) = dub_tag {
                 parts.push(tag.to_owned());
             }
-            let voices: Vec<&str> = self.ru_groups.iter().take(4).map(String::as_str).collect();
+            let voices: Vec<&str> = self.ru_groups.iter().take(6).map(String::as_str).collect();
             parts.push(voices.join(", "));
-            return parts.join(" · ");
-        }
-        // When no studio names were extracted, expand RuTor dub markers (| D, | P, | M, | L, | A)
-        // and show the informative bracket/pipe tail rather than cryptic single letters.
-        if let Some(idx) = self.title.find('[') {
-            return self.title[idx..].chars().take(74).collect();
+            return parts.join(" \u{b7} ");
         }
         if let Some(idx) = self.title.find('|') {
             let mut tokens: Vec<String> = Vec::new();
             for seg in self.title[idx + 1..].split('|') {
                 let s = seg.trim();
-                if s.is_empty() {
+                if s.is_empty() || is_video_tech_segment(s) {
                     continue;
                 }
-                let mapped = match s.to_ascii_uppercase().as_str() {
-                    "D" | "DUB" => "Дубляж",
-                    "P" | "MVO" => "Проф. озвучка",
-                    "M" => "Многоголосая",
-                    "L" | "AVO" => "Любительская",
-                    "A" => "Авторская",
-                    "SUB" | "SUBS" => "Субтитры",
-                    _ => s,
-                };
-                if !tokens.iter().any(|t| t == mapped) {
-                    tokens.push(mapped.to_owned());
+                let expanded = expand_audio_segment(s);
+                if expanded.is_empty() {
+                    continue;
+                }
+                if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&expanded)) {
+                    tokens.push(expanded);
                 }
             }
             if !tokens.is_empty() {
-                return tokens.join(" · ").chars().take(74).collect();
+                return tokens.join(" \u{b7} ");
             }
         }
         if let Some(tag) = dub_tag {
             return tag.to_owned();
         }
-        self.title.chars().take(74).collect()
+        "Оригинал / без описания озвучки".to_owned()
     }
 
     pub(crate) fn tv_badge(&self) -> (&'static str, TvBadgeTone) {
@@ -586,16 +586,102 @@ impl OnlineRelease {
 /// Recognize standard RuTor single-letter audio type markers (`| D`, `| P`, `| M`, `| L`, `| A`).
 fn rutor_dub_tag(title: &str) -> Option<&'static str> {
     for seg in title.split('|').skip(1) {
-        match seg.trim().to_ascii_uppercase().as_str() {
-            "D" | "DUB" => return Some("Дубляж"),
-            "P" | "MVO" => return Some("Проф. озвучка"),
-            "M" => return Some("Многоголосая"),
-            "L" => return Some("Любительская"),
-            "A" => return Some("Авторская"),
-            _ => {}
+        for part in seg.split(',') {
+            match part.trim().to_ascii_uppercase().as_str() {
+                "D" | "DUB" => return Some("Дубляж"),
+                "P" | "MVO" => return Some("Проф. озвучка"),
+                "M" => return Some("Многоголосая"),
+                "L" | "AVO" => return Some("Любительская"),
+                "A" => return Some("Авторская"),
+                _ => {}
+            }
         }
     }
     None
+}
+
+/// True when a pipe-separated release segment describes only video resolution / HDR / source / codec
+/// (which are already rendered as clean badges on the right).
+fn is_video_tech_segment(seg: &str) -> bool {
+    let lc = seg.trim().to_ascii_lowercase();
+    if lc.is_empty() {
+        return true;
+    }
+    let exact = [
+        "4k", "uhd", "2160p", "1080p", "720p", "hdr", "hdr10", "hdr10+", "hdr10plus",
+        "dolby vision", "dv", "hlg", "sdr", "dv/hdr", "dv/hdr10", "dv/hdr10+",
+        "dolby vision profile 5", "dolby vision profile 7", "dolby vision profile 8",
+        "dolby vision profile 8.1", "profile 5", "profile 7", "profile 8", "profile 8.1",
+        "p5", "p7", "p8", "p8.1", "hybrid", "hevc", "h265", "h.265", "x265", "h264", "h.264",
+        "x264", "avc", "av1", "10-bit", "10bit", "8-bit", "60fps", "60 fps", "open matte",
+        "imax", "imax enhanced", "remux", "bdremux", "uhd bdremux", "web-dl", "webdl",
+        "web-dlrip", "webrip", "web-rip", "bdrip", "blu-ray", "bluray", "hdtv", "dvdrip",
+        "itunes", "netflix", "amazon", "amzn", "dsnp", "disney+", "apple tv+", "atvp", "nf",
+        "hmax", "max", "ma", "vudu", "hulu", "ddp", "dd+", "dd5.1", "ddp5.1", "atmos",
+        "dolby atmos", "truehd", "dts", "dts-hd", "dts-hd ma", "ac3", "eac3", "aac", "flac",
+        "mkv", "mp4", "ts", "m2ts",
+    ];
+    if exact.contains(&lc.as_str()) {
+        return true;
+    }
+    if lc.starts_with("dolby vision") || lc.starts_with("hdr10") || lc.starts_with("profile ") {
+        return true;
+    }
+    let words: Vec<&str> = lc
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | ',' | '+' | '(' | ')'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    !words.is_empty()
+        && words.iter().all(|w| {
+            exact.contains(w)
+                || w.ends_with("fps")
+                || w.ends_with("bit")
+                || matches!(*w, "dolby" | "vision" | "profile" | "enhanced" | "matte" | "open" | "uhd" | "sdr" | "hdr" | "dv" | "4k" | "5" | "7" | "8" | "8.1" | "10" | "2160p" | "1080p" | "720p" | "5.1" | "7.1" | "2.0")
+        })
+}
+
+/// Expand RuTor audio flag lists (`"D, P, A"` -> `"Дубляж, Проф., Автор."`) while keeping studio names intact.
+fn expand_audio_segment(seg: &str) -> String {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.to_ascii_uppercase().as_str() {
+        "D" | "DUB" => return "Дубляж".to_owned(),
+        "P" | "MVO" => return "Проф. озвучка".to_owned(),
+        "M" => return "Многоголосая".to_owned(),
+        "L" | "AVO" => return "Любительская".to_owned(),
+        "A" => return "Авторская".to_owned(),
+        "SUB" | "SUBS" => return "Субтитры".to_owned(),
+        "UKR" | "UA" => return "Укр.".to_owned(),
+        "ENG" | "ORIGINAL" | "ORIG" => return "Оригинал".to_owned(),
+        _ => {}
+    }
+    if trimmed.contains(',') {
+        let mut out: Vec<String> = Vec::new();
+        for piece in trimmed.split(',') {
+            let p = piece.trim();
+            if p.is_empty() || is_video_tech_segment(p) {
+                continue;
+            }
+            let mapped = match p.to_ascii_uppercase().as_str() {
+                "D" | "DUB" => "Дубляж",
+                "P" | "MVO" => "Проф.",
+                "M" => "Многоголосая",
+                "L" | "AVO" => "Любит.",
+                "A" => "Автор.",
+                "SUB" | "SUBS" => "Субтитры",
+                "UKR" | "UA" => "Укр.",
+                "ENG" | "ORIGINAL" | "ORIG" => "Оригинал",
+                _ => p,
+            };
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(mapped)) {
+                out.push(mapped.to_owned());
+            }
+        }
+        return out.join(", ");
+    }
+    trimmed.to_owned()
 }
 
 /// Detect explicit Dolby Vision Profile 5 markers (`P5`, `Profile 5`, `Profile5`, `DV5`) in a release title.
@@ -651,6 +737,8 @@ pub(crate) struct OnlineProgressEntry {
     pub poster: String,
     #[serde(default)]
     pub backdrop: String,
+    #[serde(default)]
+    pub overview: String,
     #[serde(default)]
     pub season: Option<i32>,
     #[serde(default)]
@@ -714,6 +802,7 @@ impl OnlineProgressEntry {
             year: v.get("year").and_then(Value::as_i64).map(|n| n as i32),
             poster: normalize_img_path(v.get("poster").and_then(Value::as_str)),
             backdrop: normalize_img_path(v.get("backdrop").and_then(Value::as_str)),
+            overview: v.get("overview").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
             season: v.get("season").and_then(Value::as_i64).map(|n| n as i32),
             episode: v.get("episode").and_then(Value::as_i64).map(|n| n as i32),
             episode_title: v.get("episode_title").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
@@ -743,6 +832,7 @@ pub(crate) struct OnlinePlayMeta {
     pub year: Option<i32>,
     pub poster: String,
     pub backdrop: String,
+    pub overview: String,
     pub season: Option<i32>,
     pub episode: Option<i32>,
     pub episode_title: String,
@@ -813,9 +903,10 @@ mod tests {
         assert!(hdr.row_title().starts_with("[TV!]"));
         assert_eq!(hdr.tv_badge(), ("DTS→AC3", TvBadgeTone::Warn));
 
-        // RuTor pipe marker `| D` expands cleanly to "Дубляж" instead of bare "D".
-        let dub = rel("Фильм (2026) WEB-DL 1080p | D", "h264", &[], &[]);
-        assert_eq!(dub.voices_line(), "Дубляж");
+        // RuTor pipe marker `| D, P, A` expands cleanly, strips video tech, and non-HDR gets SDR badge.
+        let dub = rel("Фильм (2026) WEB-DL 1080p | 4K | HDR | Dolby Vision | D, P, A", "h264", &[], &[]);
+        assert_eq!(dub.voices_line(), "Дубляж, Проф., Автор.");
+        assert_eq!(dub.hdr_badge(), "SDR");
         assert_eq!(dub.tv_badge(), ("TV OK", TvBadgeTone::Ok));
     }
 }

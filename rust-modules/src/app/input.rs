@@ -811,6 +811,7 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
                         year: prog.year,
                         poster: prog.poster,
                         backdrop: prog.backdrop,
+                        overview: prog.overview,
                         season: prog.season,
                         episode: prog.episode,
                         episode_title: prog.episode_title,

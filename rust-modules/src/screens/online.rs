@@ -26,12 +26,13 @@ use crate::ui::screen::{
     GroupKind, GroupSpec, Hover, Link, Placed, RenderStrategy, Screen, ScreenEvent, Seat, Step,
     Stop,
 };
+use crate::ui::label::{HAlign, Label, VAlign};
 use crate::ui::text_view::TextView;
 use crate::ui::theme::{self, space};
 use crate::ui::tile::{TileFacts, TileKind};
 use crate::ui::widgets::{
     self, AmbientWash, Art, Button, CircleButton, ControlPalette, CtlPop, PageDots, PageGround,
-    SelMark, StatusKind, StatusOverlay, StripLay, TabGround, TabStrip, WashArt, WashRamp,
+    SelMark, Spinner, StatusKind, StatusOverlay, StripLay, TabGround, TabStrip, WashArt, WashRamp,
 };
 use crate::ui::{hero_alpha, on_axis, Env, Painter, Rect, Spring, View};
 use nj_machine::machine::{
@@ -204,6 +205,9 @@ struct Row {
     title: String,
     cards: Vec<OnlineCard>,
     elems: Vec<u32>,
+    page: u32,
+    has_more: bool,
+    more_rx: Option<Receiver<Result<(Vec<OnlineCard>, bool), ApiError>>>,
     motion: CardRow,
 }
 
@@ -212,6 +216,7 @@ pub(crate) struct OnlineScreen {
     _instance: InstanceId,
     configured: bool,
     source: OnlineSource,
+    last_cfg_source: OnlineSource,
     last_url: String,
     covered: bool,
 
@@ -256,6 +261,7 @@ impl OnlineScreen {
             _instance: instance,
             configured: cfg.is_configured(),
             source: cfg.default_source,
+            last_cfg_source: cfg.default_source,
             last_url: cfg.normalized_url(),
             covered: false,
             shelves_rx: None,
@@ -332,9 +338,11 @@ impl OnlineScreen {
         let cfg = crate::online::config_current();
         let now_cfg = cfg.is_configured();
         let now_url = cfg.normalized_url();
-        if now_cfg != self.configured || now_url != self.last_url {
+        let src_changed = cfg.default_source != self.last_cfg_source;
+        if now_cfg != self.configured || now_url != self.last_url || src_changed {
             self.configured = now_cfg;
             self.last_url = now_url;
+            self.last_cfg_source = cfg.default_source;
             self.source = cfg.default_source;
             self.base_shelves.clear();
             self.heroes.clear();
@@ -369,6 +377,13 @@ impl OnlineScreen {
             return;
         }
         self.source = next;
+        self.last_cfg_source = next;
+        // Persist user's TMDB / CUB catalog preference immediately to disk.
+        let mut cfg = crate::online::config_current();
+        if cfg.default_source != next {
+            cfg.default_source = next;
+            let _ = crate::online::save_config(cfg);
+        }
         self.shelves_rx = None;
         self.landed = false;
         self.failed = None;
@@ -386,6 +401,12 @@ impl OnlineScreen {
         fx.invalidate(Provenance::Input);
     }
 
+    fn mint_elem(&mut self) -> u32 {
+        let id = self.next_elem;
+        self.next_elem = self.next_elem.wrapping_add(1).max(FIRST_ELEM);
+        id
+    }
+
     fn rebuild_rows(&mut self) {
         let mut prev = std::mem::take(&mut self.rows);
         let mut take_motion = |key: &str| -> CardRow {
@@ -396,22 +417,21 @@ impl OnlineScreen {
         };
 
         let mut next_rows = Vec::new();
-        for shelf in &self.base_shelves {
+        let shelves = self.base_shelves.clone();
+        for shelf in &shelves {
             if shelf.items.is_empty() {
                 continue;
             }
-            let elems: Vec<u32> = (0..shelf.items.len())
-                .map(|_| {
-                    let id = self.next_elem;
-                    self.next_elem = self.next_elem.wrapping_add(1).max(FIRST_ELEM);
-                    id
-                })
-                .collect();
+            let total_slots = shelf.items.len() + usize::from(shelf.has_more);
+            let elems: Vec<u32> = (0..total_slots).map(|_| self.mint_elem()).collect();
             next_rows.push(Row {
                 key: shelf.key.clone(),
                 title: shelf.title.clone(),
                 cards: shelf.items.clone(),
                 elems,
+                page: 1,
+                has_more: shelf.has_more,
+                more_rx: None,
                 motion: take_motion(&shelf.key),
             });
         }
@@ -604,6 +624,70 @@ impl OnlineScreen {
                 Err(TryRecvError::Empty) => {}
             }
         }
+
+        // Poll per-shelf "Показать ещё" page fetches.
+        let mut seat_elem: Option<u32> = None;
+        let mut page_dirty = false;
+        for row_idx in 0..self.rows.len() {
+            let result = match self.rows[row_idx].more_rx.as_ref() {
+                Some(rx) => match rx.try_recv() {
+                    Ok(res) => Some(Some(res)),
+                    Err(TryRecvError::Disconnected) => Some(None),
+                    Err(TryRecvError::Empty) => None,
+                },
+                None => None,
+            };
+            let Some(outcome) = result else { continue };
+            self.rows[row_idx].more_rx = None;
+            page_dirty = true;
+            if let Some(Ok((new_cards, has_more))) = outcome {
+                let first_new = self.rows[row_idx].cards.len();
+                let mut added = Vec::new();
+                for card in new_cards {
+                    let dup = self.rows[row_idx]
+                        .cards
+                        .iter()
+                        .any(|c| c.tmdb_id == card.tmdb_id && c.kind == card.kind);
+                    if !dup {
+                        added.push(card);
+                    }
+                }
+                let added_n = added.len();
+                self.rows[row_idx].page += 1;
+                self.rows[row_idx].has_more = has_more && added_n > 0;
+                // Keep existing card elems intact; reuse old "more" elem as first newly added card
+                // so focus naturally lands on the first new title!
+                let old_more_elem = if self.rows[row_idx].elems.len() > first_new {
+                    self.rows[row_idx].elems.pop()
+                } else {
+                    None
+                };
+                self.rows[row_idx].cards.extend(added);
+                for i in 0..added_n {
+                    let elem = if i == 0 {
+                        old_more_elem.unwrap_or_else(|| self.mint_elem())
+                    } else {
+                        self.mint_elem()
+                    };
+                    self.rows[row_idx].elems.push(elem);
+                }
+                if self.rows[row_idx].has_more {
+                    let tail = self.mint_elem();
+                    self.rows[row_idx].elems.push(tail);
+                }
+                if added_n > 0 {
+                    seat_elem = self.rows[row_idx].elems.get(first_new).copied();
+                } else if let Some(&last_card) = self.rows[row_idx].elems.last() {
+                    seat_elem = Some(last_card);
+                }
+            }
+        }
+        if let Some(elem) = seat_elem {
+            fx.seat(FocusTarget::Elem(self.key(elem)));
+        }
+        if page_dirty {
+            fx.invalidate(Provenance::Landing(fx.from()));
+        }
     }
 
     fn bind_hero_art(&mut self) {
@@ -686,8 +770,25 @@ impl OnlineScreen {
             }
             _ => {
                 if let Some((row, col)) = self.locate(elem) {
-                    let card = self.rows[row].cards[col].clone();
-                    self.open_detail(&card, fx);
+                    if col == self.rows[row].cards.len() {
+                        // "Показать ещё" card at the tail of this shelf
+                        if self.rows[row].has_more && self.rows[row].more_rx.is_none() {
+                            let (reply, rx) = mpsc::channel();
+                            self.rows[row].more_rx = Some(rx);
+                            let key = self.rows[row].key.clone();
+                            let page = self.rows[row].page + 1;
+                            let source = self.source;
+                            fx.push(Fx::App(AppFx::Online(OnlineCmd::LoadShelfPage {
+                                source,
+                                key,
+                                page,
+                                reply,
+                            })));
+                            fx.invalidate(Provenance::Input);
+                        }
+                    } else if let Some(card) = self.rows[row].cards.get(col).cloned() {
+                        self.open_detail(&card, fx);
+                    }
                 }
             }
         }
@@ -817,7 +918,9 @@ impl OnlineScreen {
 
         self.ground.key(None, PageGround::CARD_W, dt);
 
+        let any_more_loading = self.rows.iter().any(|r| r.more_rx.is_some());
         if self.outgoing_hero.is_some()
+            || any_more_loading
             || (self.snap.pos - self.snap_target).abs() > SNAP_REST_POS
         {
             present.note(PresentEvent::Motion);
@@ -1026,31 +1129,76 @@ impl OnlineScreen {
         );
         let rect = rest.scaled(scale);
         if on_axis(rect.x, rect.w, SCR_W, GLOW_PAD) {
-            let srv = crate::online::server_id().raw();
-            let card = &model.cards[col];
-            let art = Art::Poster(Some(card_facts(card, srv)));
-            if focused && self.snap.pos > 0.5 {
-                let lag =
-                    model.motion.settle_lag(model.elems.len(), col, &RowStyle::HOME) * self.snap.pos;
-                let reveal = model.motion.band_reveal();
-                let mut sub = Vec::new();
-                if let Some(y) = card.year {
-                    sub.push(y.to_string());
+            if col >= model.cards.len() {
+                // "Показать ещё" tail card
+                let r = RowStyle::HOME.tile_radius(rect, scale);
+                let fill = if focused && self.snap.pos > 0.5 {
+                    theme::ACCENT
+                } else {
+                    [1.0, 1.0, 1.0, 0.08]
+                };
+                let ink = if focused && self.snap.pos > 0.5 {
+                    theme::ACCENT_INK
+                } else {
+                    theme::TEXT_PRIMARY
+                };
+                p.rrect(rect, r, r, fill);
+                let cx = rect.x + rect.w * 0.5;
+                let cy = rect.y + rect.h * 0.44;
+                if model.more_rx.is_some() {
+                    Spinner::new(cx, cy, 24.0 * scale)
+                        .phase(self.wait.ms())
+                        .tint(ink)
+                        .draw(&Env::inert(), p);
+                } else {
+                    let icon_d = 46.0 * scale;
+                    crate::ui::icons::draw(
+                        p,
+                        Icon::Plus,
+                        Rect::new(cx - icon_d * 0.5, cy - icon_d * 0.5, icon_d, icon_d),
+                        ink,
+                    );
                 }
-                if card.rating > 0.0 {
-                    sub.push(format!("{:.1}", card.rating));
-                }
-                let sub_s = sub.join(" \u{b7} ");
-                let label = TileLabel {
-                    title: Some(cstr(card.display_title())),
-                    caption: (!sub_s.is_empty()).then(|| cstr(&sub_s)),
-                    ..Default::default()
-                }
-                .revealed(reveal)
-                .settling(lag);
-                card_row::draw_focused(p, art, rect, scale, &RowStyle::HOME, None, &label, f.measure);
+                let txt = if model.more_rx.is_some() {
+                    c"Загрузка…"
+                } else {
+                    c"Показать ещё"
+                };
+                Label::new(txt.as_ptr(), theme::size::BODY, ink)
+                    .bold()
+                    .h(HAlign::Center)
+                    .v(VAlign::Middle)
+                    .draw(
+                        p,
+                        Rect::new(rect.x + 12.0, cy + 36.0 * scale, rect.w - 24.0, 40.0 * scale),
+                    );
             } else {
-                card_row::draw_tile(p, art, rect, scale, &RowStyle::HOME, None);
+                let srv = crate::online::server_id().raw();
+                let card = &model.cards[col];
+                let art = Art::Poster(Some(card_facts(card, srv)));
+                if focused && self.snap.pos > 0.5 {
+                    let lag =
+                        model.motion.settle_lag(model.elems.len(), col, &RowStyle::HOME) * self.snap.pos;
+                    let reveal = model.motion.band_reveal();
+                    let mut sub = Vec::new();
+                    if let Some(y) = card.year {
+                        sub.push(y.to_string());
+                    }
+                    if card.rating > 0.0 {
+                        sub.push(format!("{:.1}", card.rating));
+                    }
+                    let sub_s = sub.join(" \u{b7} ");
+                    let label = TileLabel {
+                        title: Some(cstr(card.display_title())),
+                        caption: (!sub_s.is_empty()).then(|| cstr(&sub_s)),
+                        ..Default::default()
+                    }
+                    .revealed(reveal)
+                    .settling(lag);
+                    card_row::draw_focused(p, art, rect, scale, &RowStyle::HOME, None, &label, f.measure);
+                } else {
+                    card_row::draw_tile(p, art, rect, scale, &RowStyle::HOME, None);
+                }
             }
         }
         if f.records_stops() && self.snap.pos >= 0.5 {

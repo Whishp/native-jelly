@@ -934,13 +934,17 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 ) {
                     continue;
                 }
+                let is_surface = app.pages.nav.is_surface(entry);
+                if is_surface {
+                    app.pages.request(source, NavOp::Dismiss(entry));
+                }
                 start_playback(
                     &mut app.player.session,
                     &mut app.adapters.player,
                     resume_ns,
                     super::playback::Origin::Here,
                     page_play_hud_ms(),
-                    Some(ret),
+                    (!is_surface).then_some(ret),
                     &mut app.pages,
                     &mut app.bridge,
                 );
@@ -1641,6 +1645,7 @@ fn activate_home_item(app: &mut App, source: MachineId, entry: EntryId,
                     year: prog.year,
                     poster: prog.poster,
                     backdrop: prog.backdrop,
+                    overview: prog.overview,
                     season: prog.season,
                     episode: prog.episode,
                     episode_title: prog.episode_title,
@@ -1673,6 +1678,24 @@ fn activate_home_item(app: &mut App, source: MachineId, entry: EntryId,
                         Some(ret),
                         &mut app.pages,
                         &mut app.bridge,
+                    );
+                    return;
+                }
+            } else if let Some(prog) = crate::online::progress::get(rk) {
+                // No cached stream_url yet (e.g. synced from another device) — open Releases modal
+                // in auto_play mode directly over Home so 1-click Continue picks & plays the best release!
+                let resume_ms = if resume_ns > 0 { resume_ns / 1_000_000 } else { prog.position_ms };
+                if let MachineId::Instance(instance) = source {
+                    bridge::open_content_panel(
+                        &mut app.pages,
+                        instance,
+                        Some((sid, rk)),
+                        crate::screens::registry::ContentPanel::OnlineReleases {
+                            season: prog.season,
+                            episode: prog.episode,
+                            auto_play: true,
+                            resume_ms,
+                        },
                     );
                     return;
                 }

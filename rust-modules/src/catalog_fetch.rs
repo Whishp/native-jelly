@@ -1025,7 +1025,7 @@ fn merge_with_scope(srcs: &[Src], scope: &BrowseScope) -> HubBuild {
                     thumb: entry.poster,
                     still,
                     art: entry.backdrop,
-                    summary: String::new(),
+                    summary: entry.overview,
                     rk: entry.key,
                     vcodec: String::new(),
                     acodec: String::new(),

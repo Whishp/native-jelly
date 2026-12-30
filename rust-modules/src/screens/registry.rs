@@ -193,6 +193,12 @@ pub(crate) enum OnlineCmd {
         source: crate::online::OnlineSource,
         reply: std::sync::mpsc::Sender<Result<Vec<crate::online::OnlineShelf>, crate::online::ApiError>>,
     },
+    LoadShelfPage {
+        source: crate::online::OnlineSource,
+        key: String,
+        page: u32,
+        reply: std::sync::mpsc::Sender<Result<(Vec<crate::online::OnlineCard>, bool), crate::online::ApiError>>,
+    },
     SearchReleases {
         card: crate::online::OnlineCard,
         season: Option<i32>,

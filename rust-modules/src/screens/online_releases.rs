@@ -177,43 +177,14 @@ fn fmt_bytes(b: u64) -> String {
     }
 }
 
-/// Clean headline for a release row: Source + Voiceover studios (generous room in wide 1620px panel).
+/// Clean headline for a release row: voiceovers / studios ONLY (source, resolution & HDR/SDR
+/// live cleanly in the right-hand badges so nothing duplicates).
 fn release_headline(rel: &OnlineRelease) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(src) = rel.source_badge() {
-        parts.push(src.to_owned());
-    }
-    // Include up to 6 voiceover groups so studios never vanish prematurely.
-    if !rel.ru_groups.is_empty() {
-        let voices_raw = rel.voices_line();
-        if !voices_raw.is_empty() {
-            // If `ru_groups` had more than 4 entries, join up to 6 cleanly.
-            if rel.ru_groups.len() > 4 {
-                let prefix = if voices_raw.contains(" · ") {
-                    voices_raw.split(" · ").next().unwrap_or("").to_owned()
-                } else {
-                    String::new()
-                };
-                let joined: Vec<&str> = rel.ru_groups.iter().take(6).map(String::as_str).collect();
-                if !prefix.is_empty() {
-                    parts.push(format!("{prefix} · {}", joined.join(", ")));
-                } else {
-                    parts.push(joined.join(", "));
-                }
-            } else {
-                parts.push(voices_raw);
-            }
-        }
+    let voices = rel.voices_line();
+    if !voices.is_empty() {
+        voices
     } else {
-        let voices = rel.voices_line();
-        if !voices.is_empty() {
-            parts.push(voices);
-        }
-    }
-    if parts.is_empty() {
         rel.title.clone()
-    } else {
-        parts.join(" \u{b7} ")
     }
 }
 
@@ -418,8 +389,26 @@ impl OnlineReleasesScreen {
                 {
                     self.episode_title = ep.title.clone();
                     self.episode_still = ep.thumb.clone();
+                } else if d.kind == "episode" {
+                    self.episode_title = d.title.clone();
+                    self.episode_still = d.thumb.clone();
                 }
             }
+        } else if let Some(prog) = crate::online::progress::get(&self.state.arg.rk) {
+            self.card = Some(OnlineCard {
+                tmdb_id: prog.tmdb_id,
+                kind: prog.kind,
+                title: prog.title,
+                title_ru: prog.title_ru,
+                year: prog.year,
+                poster: prog.poster,
+                backdrop: prog.backdrop,
+                rating: 0.0,
+                overview: prog.overview,
+                in_library: false,
+            });
+            self.episode_title = prog.episode_title;
+            self.episode_still = prog.still;
         }
     }
 
@@ -532,6 +521,9 @@ impl OnlineReleasesScreen {
                     .detail(release_subline(rel))
                     .checked(pos == 0 && rel.is_live())
                     .dim(!rel.is_live());
+                if let Some(src) = rel.source_badge() {
+                    row = row.badge(Badge::Text(src.to_owned()));
+                }
                 if let Some(q) = rel.quality_badge() {
                     row = row.badge(Badge::Text(q.to_owned()));
                 }
@@ -664,6 +656,7 @@ impl OnlineReleasesScreen {
             year: card.year,
             poster: card.poster.clone(),
             backdrop: card.backdrop.clone(),
+            overview: card.overview.clone(),
             season: f.season.or(self.state.arg.season),
             episode: f.episode.or(self.state.arg.episode),
             episode_title: self.episode_title.clone(),
@@ -675,7 +668,9 @@ impl OnlineReleasesScreen {
             release_title: release_headline(rel),
             release_json: serde_json::to_string(&rel.raw).unwrap_or_default(),
         };
-        fx.push(Fx::Nav(NavOp::Dismiss(self.entry)));
+        // IMPORTANT: do NOT emit `NavOp::Dismiss(self.entry)` before `ContentReq::PlayOnline` —
+        // `app::content::content_requests` checks that `self.entry` still owns input when draining
+        // `PlayOnline`, and dismisses this modal itself right before entering `PlayerScreen`.
         fx.push(Fx::App(AppFx::Content(ContentReq::PlayOnline {
             title,
             ctx,

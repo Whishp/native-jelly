@@ -12,7 +12,7 @@ pub(crate) mod progress;
 
 pub(crate) use api::{
     add_to_watchlist, details, download_release, fetch_poster, grab_watchlist, home_shelves,
-    prepare_stream, search, search_releases, seasons, status, ApiError,
+    prepare_stream, search, search_releases, seasons, shelf_page, status, ApiError,
 };
 pub(crate) use config::{
     current as config_current, default_url_hint, is_online_server, load as load_config,

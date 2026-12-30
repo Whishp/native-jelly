@@ -1386,6 +1386,7 @@ fn project_online(cards: &[crate::online::OnlineCard]) -> Projection {
             rk: crate::online::format_rk(card.kind, card.tmdb_id),
             title: card.display_title().to_owned(),
             year: card.year.unwrap_or(0),
+            part: if card.in_library { "in_library".to_owned() } else { String::new() },
             thumb: card.poster.clone(),
             art: card.backdrop.clone(),
             summary: card.overview.clone(),

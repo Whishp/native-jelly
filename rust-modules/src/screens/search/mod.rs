@@ -6,6 +6,7 @@ mod draft;
 // which otherwise has no path to this module's geometry. Replaces the deleted legacy Search
 // renderer's own `FIELD`/`CONTENT_TOP` module-level constants.
 pub(crate) mod layout;
+mod online;
 mod render;
 mod memory;
 #[cfg(test)]

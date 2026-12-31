@@ -13,6 +13,9 @@ use crate::screens::registry::{AppMsg, ContentArg, ContentReq, HomeHubIdentity, 
 use nj_machine::machine::{Delivery, EntryId, Fx, InputOwner, MachineId, NavOp};
 use crate::ui::screen::{ReturnState, ScreenEvent};
 
+#[path = "content_online.rs"]
+mod online;
+
 // (`node` stood here — `ContentArg` → `ui::trail::Node`, one of the two conversions the trail
 // needed. A `ContentArg` IS the page's identity; there is nothing to convert it to.)
 
@@ -917,37 +920,7 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 bridge::open_settings_at(&mut app.pages, crate::screens::family::SettingsPage::Videolibarr);
             }
             ContentReq::PlayOnline { title, ctx, url, decl, meta } => {
-                let resume_ns = meta.resume_ms.max(0).saturating_mul(1_000_000);
-                let mounted = bridge::player(&app.pages).is_some();
-                HELD_FEATURE.with(|slot| *slot.borrow_mut() = None);
-                if !clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted) {
-                    continue;
-                }
-                if !crate::route::request_play_direct(
-                    &mut app.player.session,
-                    app.bridge.metadata_mut(),
-                    &title,
-                    &ctx,
-                    &url,
-                    &decl,
-                    meta,
-                ) {
-                    continue;
-                }
-                let is_surface = app.pages.nav.is_surface(entry);
-                if is_surface {
-                    app.pages.request(source, NavOp::Dismiss(entry));
-                }
-                start_playback(
-                    &mut app.player.session,
-                    &mut app.adapters.player,
-                    resume_ns,
-                    super::playback::Origin::Here,
-                    page_play_hud_ms(),
-                    (!is_surface).then_some(ret),
-                    &mut app.pages,
-                    &mut app.bridge,
-                );
+                online::play_online(app, source, entry, ret, title, ctx, url, decl, meta);
             }
         }
     }
@@ -1611,97 +1584,7 @@ fn activate_home_item(app: &mut App, source: MachineId, entry: EntryId,
     sid: crate::catalog::ServerId, rk: &str, resume_ns: Option<i64>, ret: ReturnState<u32, PageMemory>, now: u32) {
     let _ = (source, entry);
     if crate::online::is_online_server(sid) {
-        if let Some(resume_ns) = resume_ns {
-            if let Some(prog) = crate::online::progress::get(rk).filter(|p| !p.stream_url.is_empty()) {
-                let decl = serde_json::from_str::<serde_json::Value>(&prog.release_json)
-                    .ok()
-                    .and_then(|v| crate::online::OnlineRelease::from_json(&v))
-                    .map(|r| r.playback_decl())
-                    .unwrap_or(crate::online::PlaybackDecl {
-                        vcodec: "hevc".into(),
-                        acodec: "aac".into(),
-                        is_4k: false,
-                        dovi_profile: 0,
-                        atmos: false,
-                    });
-                let title = prog.display_title().to_owned();
-                let ctx = match (prog.season, prog.episode) {
-                    (Some(s), Some(e)) => {
-                        if !prog.episode_title.is_empty() {
-                            format!("S{s:02}E{e:02} \u{b7} {}", prog.episode_title)
-                        } else {
-                            format!("S{s:02}E{e:02}")
-                        }
-                    }
-                    _ => prog.release_title.clone(),
-                };
-                let resume_ms = if resume_ns > 0 { resume_ns / 1_000_000 } else { prog.position_ms };
-                let meta = crate::online::OnlinePlayMeta {
-                    key: prog.key,
-                    kind: prog.kind,
-                    tmdb_id: prog.tmdb_id,
-                    title: prog.title,
-                    title_ru: prog.title_ru,
-                    year: prog.year,
-                    poster: prog.poster,
-                    backdrop: prog.backdrop,
-                    overview: prog.overview,
-                    season: prog.season,
-                    episode: prog.episode,
-                    episode_title: prog.episode_title,
-                    still: prog.still,
-                    resume_ms,
-                    torrent_hash: prog.torrent_hash,
-                    file_id: prog.file_id,
-                    stream_url: prog.stream_url.clone(),
-                    release_title: prog.release_title,
-                    release_json: prog.release_json,
-                };
-                let mounted = bridge::player(&app.pages).is_some();
-                if clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted)
-                    && crate::route::request_play_direct(
-                        &mut app.player.session,
-                        app.bridge.metadata_mut(),
-                        &title,
-                        &ctx,
-                        &prog.stream_url,
-                        &decl,
-                        meta,
-                    )
-                {
-                    start_playback(
-                        &mut app.player.session,
-                        &mut app.adapters.player,
-                        resume_ms.max(0).saturating_mul(1_000_000),
-                        super::playback::Origin::Here,
-                        HUD_LINGER_MS,
-                        Some(ret),
-                        &mut app.pages,
-                        &mut app.bridge,
-                    );
-                    return;
-                }
-            } else if let Some(prog) = crate::online::progress::get(rk) {
-                // No cached stream_url yet (e.g. synced from another device) — open Releases modal
-                // in auto_play mode directly over Home so 1-click Continue picks & plays the best release!
-                let resume_ms = if resume_ns > 0 { resume_ns / 1_000_000 } else { prog.position_ms };
-                if let MachineId::Instance(instance) = source {
-                    bridge::open_content_panel(
-                        &mut app.pages,
-                        instance,
-                        Some((sid, rk)),
-                        crate::screens::registry::ContentPanel::OnlineReleases {
-                            season: prog.season,
-                            episode: prog.episode,
-                            auto_play: true,
-                            resume_ms,
-                        },
-                    );
-                    return;
-                }
-            }
-        }
-        bridge::open_detail(&mut app.pages, &mut app.bridge, sid, rk, None, Some(ret));
+        online::activate_home_online(app, source, sid, rk, resume_ns, ret);
         return;
     }
     let snapshot = app.bridge.hubs_snapshot();

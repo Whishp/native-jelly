@@ -294,8 +294,10 @@ pub(crate) fn details(kind: OnlineKind, tmdb_id: i64) -> Result<OnlineDetails, A
         kind,
         ..Default::default()
     });
-    let jellyfin_item_id = v
-        .get("jellyfin_item_id")
+    let library_item_id = v
+        .get("library_item_id")
+        .or_else(|| v.get("plex_rating_key"))
+        .or_else(|| v.get("jellyfin_item_id"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
@@ -381,7 +383,7 @@ pub(crate) fn details(kind: OnlineKind, tmdb_id: i64) -> Result<OnlineDetails, A
         .unwrap_or_default();
     Ok(OnlineDetails {
         card,
-        jellyfin_item_id,
+        library_item_id,
         in_watchlist,
         genres,
         tagline,

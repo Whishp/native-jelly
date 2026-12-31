@@ -1,9 +1,19 @@
 //! Videolibarr online catalog, download & TorrServer streaming backend.
 //!
-//! Talks to the user's `videolibarr` server over `crate::http` using `X-Api-Key`,
-//! exposes TMDB/CUB shelves, search, title details (with optional `jellyfin_item_id`),
-//! tracker release search, qBittorrent download/grab, TorrServer stream preparation,
-//! and Continue Watching progress sync (`/api/stream/progress`).
+//! Media-server-agnostic core: talks to `videolibarr` over `crate::http` using `X-Api-Key`,
+//! exposes TMDB/CUB shelves, search, title details (with optional `library_item_id` for
+//! Jellyfin or Plex), tracker release search + verified voiceovers, qBittorrent download/grab,
+//! TorrServer stream preparation, and Continue Watching progress sync (`/api/stream/progress`).
+//!
+//! ## Fork & Plex (`plyn`) Portability Layout
+//! To keep upstream merge conflicts minimal and allow porting to `plyn-tv/plyn`:
+//! - **Portable core** (copy verbatim): `online/*`, `screens/online*.rs`.
+//! - **Thin per-layer satellites** (called via 1–10 line hooks from upstream files):
+//!   - `[data]` `metadata/online.rs`, `catalog_fetch/online.rs`, `search_online.rs`
+//!   - `[media]` `ff_online.rs`, `route/decision_online.rs`
+//!   - `[screens]` `screens/detail/online.rs`, `screens/search/online.rs`
+//!   - `[app]` `app/bridge_online.rs`, `app/content_online.rs`, `app/input_online.rs`,
+//!     `app/run_online.rs`, `app/adapters/poster_online.rs`
 
 pub(crate) mod api;
 pub(crate) mod config;

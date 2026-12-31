@@ -95,6 +95,8 @@ use std::sync::Arc;
 
 pub(crate) mod view;
 pub(crate) mod recents;
+#[path = "search_online.rs"]
+mod online;
 pub(crate) mod scope;
 
 /// Below this many characters the server answers with nothing, so asking is pure latency.
@@ -1272,8 +1274,7 @@ fn maybe_spawn(state: &mut SearchState, adapter: &Arc<SearchAdapter>, i: usize) 
         // (None), not as an answer of "this server has nothing"
         let what = catch_unwind(|| {
             if i == ONLINE_SLOT {
-                let cards = crate::online::search(&q).ok()?;
-                return Some((project_online(&cards), false));
+                return online::search_and_project(&q);
             }
             // sectionId 0 = every section, which `opt_int` sends by omitting it. The Search screen
             // is deliberately account-wide: `sectionId` only RANKS (measured — every other
@@ -1370,34 +1371,6 @@ fn project(
 /// WORKER THREAD: [`project`] for a Jellyfin answer — its title groups into their shelves, a
 /// BoxSet as a collection hit, each matching person as a Cast & Crew row; every row built straight
 /// from the `BaseItemDto`.
-fn project_online(cards: &[crate::online::OnlineCard]) -> Projection {
-    let mut out: Projection = Default::default();
-    let sid = crate::online::POSTER_SERVER_ID;
-    let movie_k = KINDS.iter().position(|x| *x == Kind::OnlineMovie);
-    let show_k = KINDS.iter().position(|x| *x == Kind::OnlineShow);
-    for card in cards {
-        let (slot, kind_id) = match card.kind {
-            crate::online::OnlineKind::Movie => (movie_k, 0),
-            crate::online::OnlineKind::Series => (show_k, 1),
-        };
-        let Some(k) = slot else { continue };
-        out[k].push(Item::Media(PmsMovie {
-            sid,
-            rk: crate::online::format_rk(card.kind, card.tmdb_id),
-            title: card.display_title().to_owned(),
-            year: card.year.unwrap_or(0),
-            part: if card.in_library { "in_library".to_owned() } else { String::new() },
-            thumb: card.poster.clone(),
-            art: card.backdrop.clone(),
-            summary: card.overview.clone(),
-            kind: kind_id,
-            unwatched: true,
-            ..Default::default()
-        }));
-    }
-    out
-}
-
 fn project_jf(found: &crate::jf::JfSearch, sid: ServerId, favs: &[(ServerId, i64, bool)]) -> Projection {
     let mut out: Projection = Default::default();
     for ((_, rows), (_, kind, _)) in found.groups.iter().zip(crate::jf::SEARCH_GROUPS) {

@@ -172,7 +172,8 @@ pub(crate) struct OnlineCredit {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OnlineDetails {
     pub card: OnlineCard,
-    pub jellyfin_item_id: Option<String>,
+    /// Local media-server item ID (Jellyfin ItemId or Plex ratingKey) when the title is on disk.
+    pub library_item_id: Option<String>,
     pub in_watchlist: bool,
     pub genres: Vec<String>,
     pub tagline: String,
@@ -963,6 +964,56 @@ impl OnlineProgressEntry {
         !self.watched
             && self.position_ms >= 15_000
             && (self.duration_ms <= 0 || self.position_ms < (self.duration_ms * 9) / 10)
+    }
+
+    /// Convert a cached progress entry with a known TorrServer `stream_url` into ready-to-play
+    /// direct stream inputs `(title, ctx, stream_url, PlaybackDecl, OnlinePlayMeta)`.
+    pub(crate) fn into_direct_play(
+        self,
+        resume_ms: i64,
+    ) -> (String, String, String, PlaybackDecl, OnlinePlayMeta) {
+        let decl = serde_json::from_str::<Value>(&self.release_json)
+            .ok()
+            .and_then(|v| OnlineRelease::from_json(&v))
+            .map(|r| r.playback_decl())
+            .unwrap_or(PlaybackDecl {
+                vcodec: "hevc".into(),
+                acodec: "aac".into(),
+                is_4k: false,
+                dovi_profile: 0,
+                atmos: false,
+            });
+        let title = self.display_title().to_owned();
+        let ctx = match (self.season, self.episode) {
+            (Some(s), Some(e)) if !self.episode_title.is_empty() => {
+                format!("S{s:02}E{e:02} \u{b7} {}", self.episode_title)
+            }
+            (Some(s), Some(e)) => format!("S{s:02}E{e:02}"),
+            _ => self.release_title.clone(),
+        };
+        let url = self.stream_url.clone();
+        let meta = OnlinePlayMeta {
+            key: self.key,
+            kind: self.kind,
+            tmdb_id: self.tmdb_id,
+            title: self.title,
+            title_ru: self.title_ru,
+            year: self.year,
+            poster: self.poster,
+            backdrop: self.backdrop,
+            overview: self.overview,
+            season: self.season,
+            episode: self.episode,
+            episode_title: self.episode_title,
+            still: self.still,
+            resume_ms,
+            torrent_hash: self.torrent_hash,
+            file_id: self.file_id,
+            stream_url: self.stream_url,
+            release_title: self.release_title,
+            release_json: self.release_json,
+        };
+        (title, ctx, url, decl, meta)
     }
 
     pub(crate) fn from_json(v: &Value) -> Option<Self> {

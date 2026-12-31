@@ -38,6 +38,9 @@
 
 use std::ffi::CStr;
 
+#[path = "bridge_online.rs"]
+mod online;
+
 use crate::screens::family::SettingsPage;
 use crate::screens::player::HudPolicy;
 use crate::screens::registry::{AppArg, AppFx, AppMounter, AppMsg, ConsentCmd, ContentArg, ContentReq, HomeCmd, HomeLike, HomeReq, HomeTab, LibraryReq, LoopReq, PageMemory};
@@ -1586,85 +1589,8 @@ impl Bridge {
             AppFx::Player(req) => self.player_reqs.push(req),
             AppFx::ItemMenu(req) => self.item_menu_reqs.push(req),
             AppFx::JfAuth(command) => super::jf_login::execute(self, command),
-            AppFx::Online(command) => self.execute_online_cmd(command),
+            AppFx::Online(command) => online::execute(command),
             AppFx::RemoteSubtitle(command) => self.metadata_mut().remote_subtitle(command),
-        }
-    }
-
-    fn execute_online_cmd(&mut self, cmd: crate::screens::registry::OnlineCmd) {
-        use crate::screens::registry::OnlineCmd;
-        match cmd {
-            OnlineCmd::LoadShelves { source, reply } => {
-                nj_base::task::spawn_small("online-shelves", move || {
-                    let res = crate::online::home_shelves(source);
-                    let _ = reply.send(res);
-                    nj_machine::idle::invalidate();
-                });
-            }
-            OnlineCmd::LoadShelfPage { source, key, page, reply } => {
-                nj_base::task::spawn_small("online-shelf-page", move || {
-                    let res = crate::online::shelf_page(source, &key, page);
-                    let _ = reply.send(res);
-                    nj_machine::idle::invalidate();
-                });
-            }
-            OnlineCmd::SearchReleases { card, season, episode, reply } => {
-                nj_base::task::spawn_small("online-releases", move || {
-                    let res = crate::online::search_releases(&card, season, episode);
-                    let _ = reply.send(res);
-                    nj_machine::idle::invalidate();
-                });
-            }
-            OnlineCmd::FetchVoices { index, release, reply } => {
-                nj_base::task::spawn_small("online-voices", move || {
-                    let res = crate::online::fetch_release_voices(&release);
-                    let _ = reply.send((index, res));
-                    nj_machine::idle::invalidate();
-                });
-            }
-            OnlineCmd::PrepareStream { release, kind, title, season, episode, reply } => {
-                nj_base::task::spawn_small("online-prepare", move || {
-                    let res = crate::online::prepare_stream(&release, kind, &title, season, episode);
-                    let _ = reply.send(res);
-                    nj_machine::idle::invalidate();
-                });
-            }
-            OnlineCmd::DownloadRelease { card, release, season, episode, reply } => {
-                nj_base::task::spawn_small("online-download", move || {
-                    let res = crate::online::download_release(&card, &release, season, episode);
-                    let _ = reply.send(res);
-                    nj_machine::idle::invalidate();
-                });
-            }
-            OnlineCmd::AddAndGrab { card, season, reply } => {
-                nj_base::task::spawn_small("online-grab", move || {
-                    let res = crate::online::add_to_watchlist(&card).and_then(|id| {
-                        let _ = crate::online::grab_watchlist(id, season);
-                        Ok(id)
-                    });
-                    let _ = reply.send(res);
-                    nj_machine::idle::invalidate();
-                });
-            }
-            OnlineCmd::SaveAndTest { url, api_key, default_source, reply } => {
-                nj_base::task::spawn_small("online-test", move || {
-                    let cfg = crate::online::OnlineConfig { url, api_key, default_source };
-                    if let Err(err) = crate::online::save_config(cfg) {
-                        let _ = reply.send(Err(err));
-                    } else {
-                        match crate::online::status(None) {
-                            Ok(st) => {
-                                crate::online::progress::spawn_refresh_from_server();
-                                let _ = reply.send(Ok(st));
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(e.message().to_owned()));
-                            }
-                        }
-                    }
-                    nj_machine::idle::invalidate();
-                });
-            }
         }
     }
 

@@ -1615,6 +1615,13 @@ impl Bridge {
                     nj_machine::idle::invalidate();
                 });
             }
+            OnlineCmd::FetchVoices { index, release, reply } => {
+                nj_base::task::spawn_small("online-voices", move || {
+                    let res = crate::online::fetch_release_voices(&release);
+                    let _ = reply.send((index, res));
+                    nj_machine::idle::invalidate();
+                });
+            }
             OnlineCmd::PrepareStream { release, kind, title, season, episode, reply } => {
                 nj_base::task::spawn_small("online-prepare", move || {
                     let res = crate::online::prepare_stream(&release, kind, &title, season, episode);

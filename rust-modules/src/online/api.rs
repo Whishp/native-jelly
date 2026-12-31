@@ -497,6 +497,33 @@ pub(crate) fn search_releases(
     Ok(out)
 }
 
+/// Verified audio voiceovers / studios fetched from the release's tracker page (`POST /api/search/voices`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReleaseVoices {
+    pub voices: Vec<String>,
+}
+
+/// `POST /api/search/voices` — fetch exact voiceover studio list from the release's tracker page.
+pub(crate) fn fetch_release_voices(release: &OnlineRelease) -> Result<ReleaseVoices, ApiError> {
+    let payload = json!({
+        "release": release.raw,
+    });
+    let v = post_json("/api/search/voices", &payload, None)?;
+    let voices = v
+        .get("voices")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ReleaseVoices { voices })
+}
+
 /// `POST /api/stream/prepare` — upload `.torrent`/magnet to TorrServer and return direct LAN URLs.
 pub(crate) fn prepare_stream(
     release: &OnlineRelease,

@@ -205,6 +205,11 @@ pub(crate) enum OnlineCmd {
         episode: Option<i32>,
         reply: std::sync::mpsc::Sender<Result<Vec<crate::online::OnlineRelease>, crate::online::ApiError>>,
     },
+    FetchVoices {
+        index: usize,
+        release: crate::online::OnlineRelease,
+        reply: std::sync::mpsc::Sender<(usize, Result<crate::online::ReleaseVoices, crate::online::ApiError>)>,
+    },
     PrepareStream {
         release: crate::online::OnlineRelease,
         kind: crate::online::OnlineKind,

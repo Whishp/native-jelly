@@ -486,8 +486,12 @@ impl OnlineRelease {
             if let Some(tag) = dub_tag {
                 parts.push(tag.to_owned());
             }
-            let voices: Vec<&str> = self.ru_groups.iter().take(6).map(String::as_str).collect();
-            parts.push(voices.join(", "));
+            let shown: Vec<&str> = self.ru_groups.iter().take(6).map(String::as_str).collect();
+            let mut joined = shown.join(", ");
+            if self.ru_groups.len() > 6 {
+                joined.push_str(&format!(" (+{})", self.ru_groups.len() - 6));
+            }
+            parts.push(joined);
             return parts.join(" \u{b7} ");
         }
         if let Some(idx) = self.title.find('|') {

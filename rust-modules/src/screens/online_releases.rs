@@ -14,13 +14,14 @@
 //! - Seamlessly switches to a file picker when a multi-file season pack has multiple video files.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ffi::CString;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use crate::catalog::ServerId;
 use crate::online::{
     ApiError, OnlineCard, OnlinePlayMeta, OnlineRelease, PlaybackDecl, PreparedStream,
-    TvBadgeTone,
+    ReleaseVoices, TvBadgeTone,
 };
 use crate::screens::registry::{AppFx, AppLike, ContentReq, MetadataLike, OnlineCmd};
 use crate::ui::frame::Budget;
@@ -97,6 +98,8 @@ const ELEM_FILTER_HDR: u32 = 13;
 const ELEM_MODE_WATCH: u32 = 20;
 const ELEM_MODE_DOWNLOAD: u32 = 21;
 const ELEM_ROW_BASE: u32 = 1000;
+const MAX_VOICE_INFLIGHT: usize = 3;
+const VOICE_FOCUS_DWELL_S: f32 = 0.18;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ReleaseFilter {
@@ -257,6 +260,13 @@ pub(crate) struct OnlineReleasesScreen {
     releases_rx: Option<Receiver<Result<Vec<OnlineRelease>, ApiError>>>,
     prepare_rx: Option<ActivePrepare>,
     download_rx: Option<Receiver<Result<(), ApiError>>>,
+    voice_tx: Sender<(usize, Result<ReleaseVoices, ApiError>)>,
+    voice_rx: Receiver<(usize, Result<ReleaseVoices, ApiError>)>,
+    voice_queued: Vec<bool>,
+    voice_queue: VecDeque<usize>,
+    voice_inflight: usize,
+    voice_focus_dwell: f32,
+    voice_focus_scheduled: bool,
     status_line: String,
     status_is_error: bool,
     auto_play_pending: bool,
@@ -278,6 +288,7 @@ impl OnlineReleasesScreen {
         let mut table = TableView::new();
         table.compact = false;
         table.list_focused = true;
+        let (voice_tx, voice_rx) = mpsc::channel();
         Self {
             entry,
             state: State {
@@ -298,6 +309,13 @@ impl OnlineReleasesScreen {
             releases_rx: None,
             prepare_rx: None,
             download_rx: None,
+            voice_tx,
+            voice_rx,
+            voice_queued: Vec::new(),
+            voice_queue: VecDeque::new(),
+            voice_inflight: 0,
+            voice_focus_dwell: 0.0,
+            voice_focus_scheduled: true,
             status_line: if auto_play {
                 "Подбор лучшей раздачи…".into()
             } else {
@@ -692,8 +710,64 @@ impl OnlineReleasesScreen {
         v
     }
 
+    fn enqueue_voice_index(&mut self, ri: usize, front: bool) {
+        if ri >= self.releases.len() || self.voice_queued.get(ri).copied().unwrap_or(true) {
+            return;
+        }
+        // Only query Videolibarr `/api/search/voices` when the release has a tracker infoUrl.
+        let has_info_url = self.releases[ri]
+            .raw
+            .get("infoUrl")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| u.starts_with("http"));
+        if !has_info_url {
+            if let Some(slot) = self.voice_queued.get_mut(ri) {
+                *slot = true;
+            }
+            return;
+        }
+        if let Some(slot) = self.voice_queued.get_mut(ri) {
+            *slot = true;
+        }
+        if front {
+            self.voice_queue.push_front(ri);
+        } else {
+            self.voice_queue.push_back(ri);
+        }
+    }
+
+    fn enqueue_visible_voices(&mut self, start_pos: usize, count: usize, front_first: bool) {
+        let end = (start_pos + count).min(self.filtered.len());
+        for pos in start_pos..end {
+            if let Some(&ri) = self.filtered.get(pos) {
+                self.enqueue_voice_index(ri, front_first && pos == start_pos);
+            }
+        }
+    }
+
+    fn pump_voice_queue<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+        if self.state.files_view || self.auto_play_pending || self.prepare_rx.is_some() {
+            return;
+        }
+        while self.voice_inflight < MAX_VOICE_INFLIGHT {
+            let Some(ri) = self.voice_queue.pop_front() else {
+                break;
+            };
+            let Some(rel) = self.releases.get(ri).cloned() else {
+                continue;
+            };
+            self.voice_inflight += 1;
+            fx.push(Fx::App(AppFx::Online(OnlineCmd::FetchVoices {
+                index: ri,
+                release: rel,
+                reply: self.voice_tx.clone(),
+            })));
+        }
+    }
+
     fn poll<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
         let mut dirty = false;
+        let mut voices_updated = false;
         let mut auto_prepare: Option<OnlineRelease> = None;
 
         if let Some(rx) = &self.releases_rx {
@@ -703,6 +777,10 @@ impl OnlineReleasesScreen {
                     match res {
                         Ok(list) => {
                             self.releases = list;
+                            self.voice_queued = vec![false; self.releases.len()];
+                            self.voice_queue.clear();
+                            self.voice_focus_dwell = 0.0;
+                            self.voice_focus_scheduled = true;
                             self.status_is_error = false;
                             if self.releases.is_empty() {
                                 self.auto_play_pending = false;
@@ -721,6 +799,10 @@ impl OnlineReleasesScreen {
                                 self.status_line.clear();
                             }
                             self.rebuild_filters_and_rows();
+                            if auto_prepare.is_none() && !self.filtered.is_empty() {
+                                self.enqueue_visible_voices(0, 6, false);
+                                self.pump_voice_queue(fx);
+                            }
                         }
                         Err(e) => {
                             self.auto_play_pending = false;
@@ -818,9 +900,28 @@ impl OnlineReleasesScreen {
             }
         }
 
+        while let Ok((ri, res)) = self.voice_rx.try_recv() {
+            self.voice_inflight = self.voice_inflight.saturating_sub(1);
+            if let Ok(rv) = res {
+                if !rv.voices.is_empty() {
+                    if let Some(rel) = self.releases.get_mut(ri) {
+                        rel.ru_groups = rv.voices;
+                        voices_updated = true;
+                    }
+                }
+            }
+        }
+        if !self.voice_queue.is_empty() {
+            self.pump_voice_queue(fx);
+        }
+
         if let Some((prep, rel, decl, idx)) = launch_now {
             self.launch_file(&prep, &rel, decl, idx, fx);
             return;
+        }
+        if voices_updated && !dirty && !self.state.files_view {
+            self.rebuild_filters_and_rows();
+            fx.invalidate(Provenance::Landing(fx.from()));
         }
         if dirty {
             self.sync_state();
@@ -838,6 +939,8 @@ impl OnlineReleasesScreen {
             if self.state.filter != flt {
                 self.state.filter = flt;
                 self.rebuild_filters_and_rows();
+                self.enqueue_visible_voices(0, 6, false);
+                self.pump_voice_queue(fx);
                 fx.invalidate(Provenance::Input);
             }
             return;
@@ -971,6 +1074,16 @@ impl<H: AppLike + MetadataLike> Machine<H> for OnlineReleasesScreen {
                 let panel = self.panel_rect();
                 let table_r = self.table_rect(panel);
                 self.table.update(dt, table_r.h);
+                if !self.voice_focus_scheduled && !self.state.files_view && !self.filtered.is_empty() {
+                    self.voice_focus_dwell += dt;
+                    fx.present().note(PresentEvent::Motion);
+                    if self.voice_focus_dwell >= VOICE_FOCUS_DWELL_S {
+                        self.voice_focus_scheduled = true;
+                        let pos = self.table.sel.max(0) as usize;
+                        self.enqueue_visible_voices(pos, 3, true);
+                        self.pump_voice_queue(fx);
+                    }
+                }
                 if self.state.busy {
                     fx.present().note(PresentEvent::Motion);
                 }
@@ -981,6 +1094,8 @@ impl<H: AppLike + MetadataLike> Machine<H> for OnlineReleasesScreen {
                     let idx = (to.elem - ELEM_ROW_BASE) as i32;
                     if idx >= 0 && idx < self.table.n_rows() {
                         self.table.sel = idx;
+                        self.voice_focus_dwell = 0.0;
+                        self.voice_focus_scheduled = false;
                         self.sync_state();
                     }
                 }
@@ -1403,9 +1518,14 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
                 .and_then(|pos| self.filtered.get(pos))
                 .and_then(|&ri| self.releases.get(ri));
             if let Some(rel) = hl_rel {
-                // Line 1: Full original release title for exact inspection
+                // Line 1: Full verified voice list when >6 studios, else full original release title
+                let footer_line1 = if rel.ru_groups.len() > 6 {
+                    format!("Озвучки: {}", rel.ru_groups.join(", "))
+                } else {
+                    rel.title.clone()
+                };
                 let full_title = nj_gfx::text::elide_by(
-                    &rel.title,
+                    &footer_line1,
                     panel.w - 2.0 * PAD_X,
                     false,
                     |t| f.measure.width_str(t, theme::size::CAPTION, false),

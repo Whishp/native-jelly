@@ -206,6 +206,7 @@ pub(crate) struct OnlineSeason {
 #[derive(Clone, Debug)]
 pub(crate) struct OnlineRelease {
     pub title: String,
+    pub indexer: String,
     pub seeders: i64,
     pub leechers: i64,
     pub size: u64,
@@ -216,6 +217,8 @@ pub(crate) struct OnlineRelease {
     pub audio_codec: String,
     pub hdr: Vec<String>,
     pub ru_groups: Vec<String>,
+    pub voices_by_type: Vec<(String, Vec<String>)>,
+    pub no_ru_audio: Option<String>,
     pub is_banned: bool,
     pub tv_compat_warnings: Vec<String>,
     /// Exact JSON object returned by `POST /api/search/releases`, passed back verbatim to `/api/stream/prepare`.
@@ -238,6 +241,12 @@ impl OnlineRelease {
         if title.is_empty() {
             return None;
         }
+        let indexer = v
+            .get("indexer")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         let seeders = v.get("seeders").and_then(Value::as_i64).unwrap_or(0);
         let leechers = v.get("leechers").and_then(Value::as_i64).unwrap_or(0);
         let size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
@@ -293,6 +302,7 @@ impl OnlineRelease {
 
         Some(Self {
             title,
+            indexer,
             seeders,
             leechers,
             size,
@@ -303,6 +313,8 @@ impl OnlineRelease {
             audio_codec,
             hdr,
             ru_groups,
+            voices_by_type: Vec::new(),
+            no_ru_audio: None,
             is_banned,
             tv_compat_warnings,
             raw: v.clone(),
@@ -473,6 +485,15 @@ impl OnlineRelease {
     /// Clean voiceover / audio description for a release row — strips technical video/source/HDR/resolution
     /// tokens (which already live in the right-hand badges `[WEB-DL] [4K] [DV]` / `[SDR]`).
     pub(crate) fn voices_line(&self) -> String {
+        if let Some(ref msg) = self.no_ru_audio {
+            return msg.clone();
+        }
+        if !self.voices_by_type.is_empty() {
+            let formatted = format_voices_by_type(&self.voices_by_type);
+            if !formatted.is_empty() {
+                return formatted;
+            }
+        }
         if !self.ru_groups.is_empty() {
             return self.ru_groups.join(", ");
         }
@@ -539,6 +560,53 @@ impl OnlineRelease {
         }
         parts.join(" · ")
     }
+}
+
+/// Format type-grouped studios from `/api/search/voices` into a readable TV line:
+/// `Дубляж: Bravo Records, Red Head Sound · MVO: LostFilm, TVShows · Автор.: Юрий Сербин`.
+fn format_voices_by_type(groups: &[(String, Vec<String>)]) -> String {
+    let mut dub: Vec<String> = Vec::new();
+    let mut mvo: Vec<String> = Vec::new();
+    let mut dvo: Vec<String> = Vec::new();
+    let mut avo: Vec<String> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+
+    let push_uniq = |dst: &mut Vec<String>, names: &[String]| {
+        for n in names {
+            let t = n.trim();
+            if !t.is_empty() && !dst.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                dst.push(t.to_owned());
+            }
+        }
+    };
+
+    for (kind, names) in groups {
+        match kind.to_ascii_uppercase().as_str() {
+            "DUB" => push_uniq(&mut dub, names),
+            "MVO" => push_uniq(&mut mvo, names),
+            "DVO" => push_uniq(&mut dvo, names),
+            "AVO" | "VO" => push_uniq(&mut avo, names),
+            _ => push_uniq(&mut other, names),
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if !dub.is_empty() {
+        parts.push(format!("Дубляж: {}", dub.join(", ")));
+    }
+    if !mvo.is_empty() {
+        parts.push(format!("MVO: {}", mvo.join(", ")));
+    }
+    if !dvo.is_empty() {
+        parts.push(format!("DVO: {}", dvo.join(", ")));
+    }
+    if !avo.is_empty() {
+        parts.push(format!("Автор.: {}", avo.join(", ")));
+    }
+    if !other.is_empty() {
+        parts.push(other.join(", "));
+    }
+    parts.join(" \u{b7} ")
 }
 
 /// Recognize standard RuTor single-letter audio type markers (`| D`, `| P`, `| M`, `| L`, `| A`).
@@ -867,5 +935,23 @@ mod tests {
         assert_eq!(dub.hdr_badge(), "SDR");
         assert_eq!(dub.playback_mode_label(), "Direct");
         assert_eq!(p7.playback_mode_label(), "Direct");
+        assert_eq!(dub.indexer, "RuTor");
+
+        // Type-grouped voices clearly separate Дубляж / MVO / Автор.
+        let mut grouped = rel("Дюна 2 (2024) UHD BDRemux 2160p", "hevc", &["dolby-vision"], &[]);
+        grouped.voices_by_type = vec![
+            ("DUB".into(), vec!["Bravo Records".into(), "Red Head Sound".into()]),
+            ("MVO".into(), vec!["LostFilm".into(), "TVShows".into()]),
+            ("VO".into(), vec!["Юрий Сербин".into()]),
+            ("AVO".into(), vec!["Яроцкий".into()]),
+        ];
+        assert_eq!(
+            grouped.voices_line(),
+            "Дубляж: Bravo Records, Red Head Sound \u{b7} MVO: LostFilm, TVShows \u{b7} Автор.: Юрий Сербин, Яроцкий"
+        );
+
+        // Verified non-Russian release shows clear notice instead of misleading fallback tags.
+        grouped.no_ru_audio = Some("Без русской озвучки (Укр.)".into());
+        assert_eq!(grouped.voices_line(), "Без русской озвучки (Укр.)");
     }
 }

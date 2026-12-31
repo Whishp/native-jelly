@@ -191,9 +191,12 @@ fn release_headline(rel: &OnlineRelease) -> String {
     }
 }
 
-/// Clean subtitle for a release row: Size · Seeders · Peers · Direct / Нужен транскод.
+/// Clean subtitle for a release row: Tracker · Size · Seeders · Peers · Direct / Нужен транскод.
 fn release_subline(rel: &OnlineRelease) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if !rel.indexer.is_empty() {
+        parts.push(rel.indexer.clone());
+    }
     let sz = rel.size_label();
     if !sz.is_empty() {
         parts.push(sz);
@@ -202,6 +205,16 @@ fn release_subline(rel: &OnlineRelease) -> String {
     parts.push(format!("Пиры {}", rel.leechers));
     parts.push(rel.playback_mode_label().to_owned());
     parts.join(" \u{b7} ")
+}
+
+fn title_has_ukr_tag(title: &str) -> bool {
+    title.split('|').skip(1).any(|seg| {
+        seg.split(',').any(|p| {
+            let u = p.trim().to_ascii_uppercase();
+            matches!(u.as_str(), "UKR" | "UA")
+                || p.trim().to_lowercase().starts_with("укр")
+        })
+    })
 }
 
 struct State {
@@ -531,11 +544,12 @@ impl OnlineReleasesScreen {
         } else {
             for (pos, &ri) in self.filtered.iter().enumerate() {
                 let rel = &self.releases[ri];
+                let is_usable = rel.is_live() && rel.no_ru_audio.is_none();
                 let mut row = Row::new(release_headline(rel))
                     .wrap_label(true)
                     .detail(release_subline(rel))
-                    .checked(pos == 0 && rel.is_live())
-                    .dim(!rel.is_live());
+                    .checked(pos == 0 && is_usable)
+                    .dim(!is_usable);
                 if let Some(src) = rel.source_badge() {
                     row = row.badge(Badge::Text(src.to_owned()));
                 }
@@ -900,9 +914,19 @@ impl OnlineReleasesScreen {
         while let Ok((ri, res)) = self.voice_rx.try_recv() {
             self.voice_inflight = self.voice_inflight.saturating_sub(1);
             if let Ok(rv) = res {
-                if !rv.voices.is_empty() {
-                    if let Some(rel) = self.releases.get_mut(ri) {
+                if let Some(rel) = self.releases.get_mut(ri) {
+                    if !rv.voices_by_type.is_empty() || !rv.voices.is_empty() {
+                        rel.voices_by_type = rv.voices_by_type;
                         rel.ru_groups = rv.voices;
+                        rel.no_ru_audio = None;
+                        voices_updated = true;
+                    } else if rv.status == "empty" && rv.voice_types.is_empty() {
+                        let has_ukr = rv.has_uk_subs || title_has_ukr_tag(&rel.title);
+                        rel.no_ru_audio = Some(if has_ukr {
+                            "Без русской озвучки (Укр.)".into()
+                        } else {
+                            "Без русской озвучки".into()
+                        });
                         voices_updated = true;
                     }
                 }

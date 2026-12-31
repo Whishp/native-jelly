@@ -501,6 +501,10 @@ pub(crate) fn search_releases(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReleaseVoices {
     pub voices: Vec<String>,
+    pub voices_by_type: Vec<(String, Vec<String>)>,
+    pub voice_types: Vec<String>,
+    pub status: String,
+    pub has_uk_subs: bool,
 }
 
 /// `POST /api/search/voices` — fetch exact voiceover studio list from the release's tracker page.
@@ -521,7 +525,64 @@ pub(crate) fn fetch_release_voices(release: &OnlineRelease) -> Result<ReleaseVoi
                 .collect()
         })
         .unwrap_or_default();
-    Ok(ReleaseVoices { voices })
+    let voices_by_type = v
+        .get("voicesByType")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| {
+                    let kind = g.get("type")?.as_str()?.trim().to_ascii_uppercase();
+                    if kind.is_empty() {
+                        return None;
+                    }
+                    let names: Vec<String> = g
+                        .get("names")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    (!names.is_empty()).then_some((kind, names))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let voice_types = v
+        .get("voiceTypes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let status = v
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let has_uk_subs = v
+        .get("subtitles")
+        .and_then(|s| s.get("languages"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|l| l.eq_ignore_ascii_case("uk"))
+        });
+    Ok(ReleaseVoices {
+        voices,
+        voices_by_type,
+        voice_types,
+        status,
+        has_uk_subs,
+    })
 }
 
 /// `POST /api/stream/prepare` — upload `.torrent`/magnet to TorrServer and return direct LAN URLs.

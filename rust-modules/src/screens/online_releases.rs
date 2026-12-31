@@ -44,7 +44,7 @@ use nj_machine::present::{PresentEvent, Provenance};
 pub(crate) const NAME: &str = "onlinereleases";
 
 pub(crate) const SHAPE: [&str; 2] = [
-    "OnlineReleasesScreen{arg:OnlineReleasesArg{host:u32,sid:u32,rk:str,season:opt<i32>,episode:opt<i32>,auto_play:bool,resume_ms:i64},mode:u8,filter:u8,files:bool,sel:i32,n:u32,busy:bool}",
+    "OnlineReleasesScreen{arg:OnlineReleasesArg{host:u32,sid:u32,rk:str,season:opt<i32>,episode:opt<i32>,auto_play:bool,resume_ms:i64},mode:u8,filter:u8,sort:u8,files:bool,sel:i32,n:u32,busy:bool}",
     TableView::MOTION_SHAPE,
 ];
 
@@ -90,15 +90,20 @@ const RISE: f32 = Popover::RISE;
 // Focus groups & element keys
 const GROUP_TOP_CONTROLS: GroupId = GroupId(0);
 const GROUP_LIST: GroupId = GroupId(1);
+const GROUP_MODE: GroupId = GroupId(2);
 
 const ELEM_FILTER_ALL: u32 = 10;
 const ELEM_FILTER_4K: u32 = 11;
 const ELEM_FILTER_1080P: u32 = 12;
 const ELEM_FILTER_HDR: u32 = 13;
+const ELEM_SORT_SCORE: u32 = 15;
+const ELEM_SORT_SEEDS: u32 = 16;
+const ELEM_SORT_NEWEST: u32 = 17;
 const ELEM_MODE_WATCH: u32 = 20;
 const ELEM_MODE_DOWNLOAD: u32 = 21;
 const ELEM_ROW_BASE: u32 = 1000;
 const MAX_VOICE_INFLIGHT: usize = 3;
+const INITIAL_VOICE_PREFETCH: usize = 10;
 const VOICE_FOCUS_DWELL_S: f32 = 0.18;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,6 +154,40 @@ impl ReleaseFilter {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReleaseSort {
+    Score,
+    Seeds,
+    Newest,
+}
+
+impl ReleaseSort {
+    fn from_elem(e: u32) -> Option<Self> {
+        match e {
+            ELEM_SORT_SCORE => Some(Self::Score),
+            ELEM_SORT_SEEDS => Some(Self::Seeds),
+            ELEM_SORT_NEWEST => Some(Self::Newest),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Score => 0,
+            Self::Seeds => 1,
+            Self::Newest => 2,
+        }
+    }
+
+    fn index(self) -> i32 {
+        match self {
+            Self::Score => 0,
+            Self::Seeds => 1,
+            Self::Newest => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ActionMode {
     Watch,
     Download,
@@ -180,18 +219,23 @@ fn fmt_bytes(b: u64) -> String {
     }
 }
 
-/// Clean headline for a release row: voiceovers / studios ONLY (source, resolution & HDR/SDR
-/// live cleanly in the right-hand badges so nothing duplicates).
+/// Clean headline for a release row: optional series season/episode scope + voiceovers/studios
+/// (source, resolution & HDR/SDR live cleanly in the right-hand badges so nothing duplicates).
 fn release_headline(rel: &OnlineRelease) -> String {
     let voices = rel.voices_line();
-    if !voices.is_empty() {
+    let core = if !voices.is_empty() {
         voices
     } else {
         rel.title.clone()
+    };
+    if let Some(scope) = rel.series_scope_label() {
+        format!("{scope} \u{b7} {core}")
+    } else {
+        core
     }
 }
 
-/// Clean subtitle for a release row: Tracker · Size · Seeders · Peers · Direct / Нужен транскод.
+/// Clean subtitle for a release row: Tracker · Size · Seeders · Peers · Date · Direct / Нужен транскод.
 fn release_subline(rel: &OnlineRelease) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !rel.indexer.is_empty() {
@@ -203,24 +247,18 @@ fn release_subline(rel: &OnlineRelease) -> String {
     }
     parts.push(format!("Сиды {}", rel.seeders));
     parts.push(format!("Пиры {}", rel.leechers));
+    if let Some(dt) = rel.publish_date_label() {
+        parts.push(dt);
+    }
     parts.push(rel.playback_mode_label().to_owned());
     parts.join(" \u{b7} ")
-}
-
-fn title_has_ukr_tag(title: &str) -> bool {
-    title.split('|').skip(1).any(|seg| {
-        seg.split(',').any(|p| {
-            let u = p.trim().to_ascii_uppercase();
-            matches!(u.as_str(), "UKR" | "UA")
-                || p.trim().to_lowercase().starts_with("укр")
-        })
-    })
 }
 
 struct State {
     arg: OnlineReleasesArg,
     mode: ActionMode,
     filter: ReleaseFilter,
+    sort: ReleaseSort,
     files_view: bool,
     sel: i32,
     count: u32,
@@ -232,6 +270,7 @@ impl LogicalState for State {
         self.arg.write(w);
         w.u8(self.mode.code())
             .u8(self.filter.code())
+            .u8(self.sort.code())
             .bool(self.files_view)
             .u32(self.sel as u32)
             .u32(self.count)
@@ -239,10 +278,11 @@ impl LogicalState for State {
     }
     fn probe(&self, out: &mut String) {
         out.push_str(&format!(
-            "onlinereleases rk={} mode={} flt={} files={} sel={} n={} busy={}",
+            "onlinereleases rk={} mode={} flt={} sort={} files={} sel={} n={} busy={}",
             self.arg.rk,
             self.mode.code(),
             self.filter.code(),
+            self.sort.code(),
             self.files_view,
             self.sel,
             self.count,
@@ -286,6 +326,9 @@ pub(crate) struct OnlineReleasesScreen {
     filter_tabs: TabStrip,
     filter_lays: Vec<StripLay>,
     filter_pop: CtlPop<1>,
+    sort_tabs: TabStrip,
+    sort_lays: Vec<StripLay>,
+    sort_pop: CtlPop<1>,
     mode_tabs: TabStrip,
     mode_lays: Vec<StripLay>,
     mode_pop: CtlPop<1>,
@@ -304,6 +347,7 @@ impl OnlineReleasesScreen {
                 arg,
                 mode: ActionMode::Watch,
                 filter: ReleaseFilter::All,
+                sort: ReleaseSort::Score,
                 files_view: false,
                 sel: 0,
                 count: 0,
@@ -338,6 +382,9 @@ impl OnlineReleasesScreen {
             filter_tabs: TabStrip::new(),
             filter_lays: Vec::new(),
             filter_pop: CtlPop::new(),
+            sort_tabs: TabStrip::new(),
+            sort_lays: Vec::new(),
+            sort_pop: CtlPop::new(),
             mode_tabs: TabStrip::new(),
             mode_lays: Vec::new(),
             mode_pop: CtlPop::new(),
@@ -358,6 +405,10 @@ impl OnlineReleasesScreen {
             PANEL_W,
             PANEL_H,
         )
+    }
+
+    fn mode_y(&self, panel: Rect) -> f32 {
+        panel.y + 16.0
     }
 
     fn controls_y(&self, panel: Rect) -> f32 {
@@ -464,6 +515,33 @@ impl OnlineReleasesScreen {
                 measure,
             );
         }
+        if self.sort_lays.is_empty() {
+            let labels = [
+                "Скоринг".to_owned(),
+                "Сиды".to_owned(),
+                "Новизна".to_owned(),
+            ];
+            let tmp = widgets::strip_layout_measured(
+                labels.iter().cloned(),
+                0.0,
+                theme::size::BODY,
+                widgets::STRIP_GAP,
+                measure,
+            );
+            let total_w = tmp
+                .last()
+                .zip(tmp.first())
+                .map(|(last, first)| (last.x + last.w) - first.x + 2.0 * widgets::STRIP_PAD)
+                .unwrap_or(320.0);
+            let start_x = panel.x + panel.w - PAD_X - total_w + widgets::STRIP_PAD;
+            self.sort_lays = widgets::strip_layout_measured(
+                labels.into_iter(),
+                start_x,
+                theme::size::BODY,
+                widgets::STRIP_GAP,
+                measure,
+            );
+        }
         if !self.state.files_view && !self.filters.is_empty() && self.filter_lays.is_empty() {
             self.filter_lays = widgets::strip_layout_measured(
                 self.filters.iter().map(|(_, lbl)| lbl.clone()),
@@ -511,6 +589,31 @@ impl OnlineReleasesScreen {
             .filter(|(_, r)| self.state.filter.matches(r))
             .map(|(i, _)| i)
             .collect();
+        let sort_mode = self.state.sort;
+        let releases_ref = &self.releases;
+        self.filtered.sort_by(|&ai, &bi| {
+            let a = &releases_ref[ai];
+            let b = &releases_ref[bi];
+            match sort_mode {
+                ReleaseSort::Score => b
+                    .is_live()
+                    .cmp(&a.is_live())
+                    .then_with(|| b.score.cmp(&a.score))
+                    .then_with(|| a.has_blocking_tv_warn().cmp(&b.has_blocking_tv_warn()))
+                    .then_with(|| b.seeders.cmp(&a.seeders)),
+                ReleaseSort::Seeds => b
+                    .seeders
+                    .cmp(&a.seeders)
+                    .then_with(|| b.score.cmp(&a.score))
+                    .then_with(|| b.publish_date.cmp(&a.publish_date)),
+                ReleaseSort::Newest => b
+                    .publish_date
+                    .cmp(&a.publish_date)
+                    .then_with(|| b.is_live().cmp(&a.is_live()))
+                    .then_with(|| b.score.cmp(&a.score))
+                    .then_with(|| b.seeders.cmp(&a.seeders)),
+            }
+        });
 
         let mut rows: Vec<Row> = Vec::new();
         if self.state.files_view {
@@ -715,10 +818,19 @@ impl OnlineReleasesScreen {
             for (f, _) in &self.filters {
                 v.push(f.elem());
             }
-            v.push(ELEM_MODE_WATCH);
-            v.push(ELEM_MODE_DOWNLOAD);
+            v.push(ELEM_SORT_SCORE);
+            v.push(ELEM_SORT_SEEDS);
+            v.push(ELEM_SORT_NEWEST);
         }
         v
+    }
+
+    fn mode_control_elems(&self) -> Vec<u32> {
+        if self.state.files_view {
+            Vec::new()
+        } else {
+            vec![ELEM_MODE_WATCH, ELEM_MODE_DOWNLOAD]
+        }
     }
 
     fn enqueue_voice_index(&mut self, ri: usize, front: bool) {
@@ -811,7 +923,7 @@ impl OnlineReleasesScreen {
                             }
                             self.rebuild_filters_and_rows();
                             if auto_prepare.is_none() && !self.filtered.is_empty() {
-                                self.enqueue_visible_voices(0, 6, false);
+                                self.enqueue_visible_voices(0, INITIAL_VOICE_PREFETCH, false);
                                 self.pump_voice_queue(fx);
                             }
                         }
@@ -921,12 +1033,7 @@ impl OnlineReleasesScreen {
                         rel.no_ru_audio = None;
                         voices_updated = true;
                     } else if rv.status == "empty" && rv.voice_types.is_empty() {
-                        let has_ukr = rv.has_uk_subs || title_has_ukr_tag(&rel.title);
-                        rel.no_ru_audio = Some(if has_ukr {
-                            "Без русской озвучки (Укр.)".into()
-                        } else {
-                            "Без русской озвучки".into()
-                        });
+                        rel.no_ru_audio = Some("Без русской озвучки".into());
                         voices_updated = true;
                     }
                 }
@@ -959,8 +1066,20 @@ impl OnlineReleasesScreen {
         if let Some(flt) = ReleaseFilter::from_elem(elem) {
             if self.state.filter != flt {
                 self.state.filter = flt;
+                self.table.sel = 0;
                 self.rebuild_filters_and_rows();
-                self.enqueue_visible_voices(0, 6, false);
+                self.enqueue_visible_voices(0, INITIAL_VOICE_PREFETCH, false);
+                self.pump_voice_queue(fx);
+                fx.invalidate(Provenance::Input);
+            }
+            return;
+        }
+        if let Some(srt) = ReleaseSort::from_elem(elem) {
+            if self.state.sort != srt {
+                self.state.sort = srt;
+                self.table.sel = 0;
+                self.rebuild_filters_and_rows();
+                self.enqueue_visible_voices(0, INITIAL_VOICE_PREFETCH, false);
                 self.pump_voice_queue(fx);
                 fx.invalidate(Provenance::Input);
             }
@@ -1052,6 +1171,13 @@ impl<H: AppLike + MetadataLike> Machine<H> for OnlineReleasesScreen {
                     .iter()
                     .position(|(x, _)| *x == self.state.filter)
                     .unwrap_or(0);
+                let sort_focus = focused_elem.and_then(|e| match e {
+                    ELEM_SORT_SCORE => Some(0),
+                    ELEM_SORT_SEEDS => Some(1),
+                    ELEM_SORT_NEWEST => Some(2),
+                    _ => None,
+                });
+                let active_sort = self.state.sort.index();
                 let mode_focus = match focused_elem {
                     Some(ELEM_MODE_WATCH) => Some(0),
                     Some(ELEM_MODE_DOWNLOAD) => Some(1),
@@ -1078,6 +1204,20 @@ impl<H: AppLike + MetadataLike> Machine<H> for OnlineReleasesScreen {
                     );
                     self.filter_pop.step(filter_focus.map(|_| 0), dt);
                 }
+                if !self.sort_lays.is_empty() {
+                    let lays = &self.sort_lays;
+                    self.sort_tabs.update(
+                        active_sort,
+                        sort_focus.map_or(-1, |i| i as i32),
+                        |i| lays.get(i).map(|l| {
+                            let r = widgets::strip_pill_rect(l, 0.0, STRIP_H);
+                            (r.x, r.w)
+                        }),
+                        SelMark::Travels,
+                        dt,
+                    );
+                    self.sort_pop.step(sort_focus.map(|_| 0), dt);
+                }
                 if !self.mode_lays.is_empty() {
                     let lays = &self.mode_lays;
                     self.mode_tabs.update(
@@ -1101,7 +1241,7 @@ impl<H: AppLike + MetadataLike> Machine<H> for OnlineReleasesScreen {
                     if self.voice_focus_dwell >= VOICE_FOCUS_DWELL_S {
                         self.voice_focus_scheduled = true;
                         let pos = self.table.sel.max(0) as usize;
-                        self.enqueue_visible_voices(pos, 3, true);
+                        self.enqueue_visible_voices(pos, 8, true);
                         self.pump_voice_queue(fx);
                     }
                 }
@@ -1181,6 +1321,34 @@ impl<H: AppLike + MetadataLike> Machine<H> for OnlineReleasesScreen {
 impl<H: AppLike + MetadataLike> Focusable<H> for OnlineReleasesScreen {
     fn groups(&self, _cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
         let panel = self.panel_rect();
+        let mode_elems = self.mode_control_elems();
+        if !mode_elems.is_empty() {
+            let mode_left = self
+                .mode_lays
+                .first()
+                .map(|l| l.x - widgets::STRIP_PAD)
+                .unwrap_or(panel.x + panel.w - PAD_X - 260.0);
+            out.push(GroupSpec {
+                id: GROUP_MODE,
+                kind: GroupKind::Row { wrap: false },
+                seat: Seat::Remembered,
+                reachable: AxisMask::BOTH,
+                edge: [
+                    EdgeRule::Stop,
+                    EdgeRule::Geometric,
+                    EdgeRule::Stop,
+                    EdgeRule::Stop,
+                ],
+                extent: Rect::new(
+                    mode_left,
+                    self.mode_y(panel),
+                    (panel.x + panel.w - PAD_X - mode_left).max(120.0),
+                    STRIP_H,
+                ),
+                len: mode_elems.len(),
+                elem: ElemKind::Control,
+            });
+        }
         let top_elems = self.top_control_elems();
         if !top_elems.is_empty() {
             out.push(GroupSpec {
@@ -1189,7 +1357,11 @@ impl<H: AppLike + MetadataLike> Focusable<H> for OnlineReleasesScreen {
                 seat: Seat::Remembered,
                 reachable: AxisMask::BOTH,
                 edge: [
-                    EdgeRule::Stop,
+                    if mode_elems.is_empty() {
+                        EdgeRule::Stop
+                    } else {
+                        EdgeRule::Geometric
+                    },
                     EdgeRule::Geometric,
                     EdgeRule::Stop,
                     EdgeRule::Stop,
@@ -1229,7 +1401,9 @@ impl<H: AppLike + MetadataLike> Focusable<H> for OnlineReleasesScreen {
     }
 
     fn group_of(&self, elem: &u32, _cx: &Cx<'_, H>) -> Option<GroupId> {
-        if self.top_control_elems().contains(elem) {
+        if self.mode_control_elems().contains(elem) {
+            Some(GROUP_MODE)
+        } else if self.top_control_elems().contains(elem) {
             Some(GROUP_TOP_CONTROLS)
         } else if *elem >= ELEM_ROW_BASE
             && ((*elem - ELEM_ROW_BASE) as usize) < self.row_count_selectable()
@@ -1241,6 +1415,14 @@ impl<H: AppLike + MetadataLike> Focusable<H> for OnlineReleasesScreen {
     }
 
     fn neighbour(&self, from: FocusKey<u32>, dir: Dir, _cx: &Cx<'_, H>) -> Step<u32> {
+        let mode = self.mode_control_elems();
+        if let Some(pos) = mode.iter().position(|&e| e == from.elem) {
+            return match dir {
+                Dir::Left if pos > 0 => Step::Move(self.key(mode[pos - 1])),
+                Dir::Right if pos + 1 < mode.len() => Step::Move(self.key(mode[pos + 1])),
+                _ => Step::Edge,
+            };
+        }
         let top = self.top_control_elems();
         if let Some(pos) = top.iter().position(|&e| e == from.elem) {
             return match dir {
@@ -1275,15 +1457,26 @@ impl<H: AppLike + MetadataLike> Focusable<H> for OnlineReleasesScreen {
                 index: Some(pos as u32),
             });
         }
-        if *elem == ELEM_MODE_WATCH || *elem == ELEM_MODE_DOWNLOAD {
-            let pos = usize::from(*elem == ELEM_MODE_DOWNLOAD);
-            let lay = self.mode_lays.get(pos)?;
+        if let Some(srt) = ReleaseSort::from_elem(*elem) {
+            let pos = srt.index() as usize;
+            let lay = self.sort_lays.get(pos)?;
             let r = widgets::strip_pill_rect(lay, cy, STRIP_H);
             return Some(Placed {
                 rect: r,
                 rest_rect: r,
                 clip: panel,
                 index: Some((self.filters.len() + pos) as u32),
+            });
+        }
+        if *elem == ELEM_MODE_WATCH || *elem == ELEM_MODE_DOWNLOAD {
+            let pos = usize::from(*elem == ELEM_MODE_DOWNLOAD);
+            let lay = self.mode_lays.get(pos)?;
+            let r = widgets::strip_pill_rect(lay, self.mode_y(panel), STRIP_H);
+            return Some(Placed {
+                rect: r,
+                rest_rect: r,
+                clip: panel,
+                index: Some(pos as u32),
             });
         }
         if *elem >= ELEM_ROW_BASE {
@@ -1314,6 +1507,12 @@ impl<H: AppLike + MetadataLike> Focusable<H> for OnlineReleasesScreen {
     }
 
     fn seat(&self, group: GroupId, _from: Placed, _cx: &Cx<'_, H>) -> FocusKey<u32> {
+        if group == GROUP_MODE {
+            return self.key(match self.state.mode {
+                ActionMode::Watch => ELEM_MODE_WATCH,
+                ActionMode::Download => ELEM_MODE_DOWNLOAD,
+            });
+        }
         if group == GROUP_TOP_CONTROLS {
             return self.key(self.state.filter.elem());
         }
@@ -1372,10 +1571,16 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
                 theme::DIAG_LINK_SUSTAINS
             };
             (self.status_line.clone(), col)
-        } else if !self.state.files_view && !self.releases.is_empty() {
-            (format!("Показано: {}", self.filtered.len()), theme::TEXT_TERTIARY)
         } else {
             (String::new(), theme::TEXT_TERTIARY)
+        };
+        let right_edge = if !self.state.files_view {
+            self.mode_lays
+                .first()
+                .map(|l| l.x - widgets::STRIP_PAD - 24.0)
+                .unwrap_or(panel.x + panel.w - PAD_X - 280.0)
+        } else {
+            panel.x + panel.w - PAD_X
         };
         let spinner_extra = if self.state.busy {
             Spinner::inline_gutter()
@@ -1388,11 +1593,11 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
             (f.measure.width_str(&right_summary, theme::size::CAPTION, false)
                 + spinner_extra
                 + space::LG)
-                .min(panel.w * 0.45)
+                .min(panel.w * 0.35)
         };
         let title_elided = nj_gfx::text::elide_by(
             &title_str,
-            (panel.w - 2.0 * PAD_X - right_w).max(200.0),
+            (right_edge - (panel.x + PAD_X) - right_w).max(200.0),
             false,
             |t| f.measure.width_str(t, theme::size::HEADLINE, true),
         );
@@ -1407,14 +1612,14 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
             1,
         );
         if !right_summary.is_empty() {
-            let max_rw = (panel.w * 0.45 - spinner_extra).max(120.0);
+            let max_rw = (panel.w * 0.35 - spinner_extra).max(120.0);
             let elided_right = nj_gfx::text::elide_by(&right_summary, max_rw, false, |t| {
                 f.measure.width_str(t, theme::size::CAPTION, false)
             });
             if self.state.busy {
                 let tw = f.measure.width_str(&elided_right, theme::size::CAPTION, false);
                 Spinner::leading(
-                    panel.x + panel.w - PAD_X - tw - Spinner::inline_gutter(),
+                    right_edge - tw - Spinner::inline_gutter(),
                     panel.y + 38.0,
                 )
                 .phase(f.cx.tick.ms)
@@ -1424,7 +1629,7 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
             let rc = cstr(&elided_right);
             p.text(
                 rc.as_ptr(),
-                panel.x + panel.w - PAD_X,
+                right_edge,
                 panel.y + 28.0,
                 theme::size::CAPTION,
                 right_col,
@@ -1433,9 +1638,24 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
             );
         }
 
-        // Top controls row: Filter TabStrip (left) + [ Смотреть | Скачать ] Mode TabStrip (right)
+        // Header right: [ Смотреть | Скачать ] Mode TabStrip
+        // Controls row: Filter TabStrip (left) + [ Скоринг | Сиды | Новизна ] Sort TabStrip (right)
         if !self.state.files_view {
+            let my = self.mode_y(panel);
             let cy = self.controls_y(panel);
+            if !self.mode_lays.is_empty() {
+                widgets::draw_strip(
+                    p,
+                    &self.mode_tabs,
+                    &self.mode_lays,
+                    my,
+                    STRIP_H,
+                    0.0,
+                    TabGround::Plated {
+                        pop: self.mode_pop.scale(0),
+                    },
+                );
+            }
             if !self.filter_lays.is_empty() {
                 widgets::draw_strip(
                     p,
@@ -1449,20 +1669,36 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
                     },
                 );
             }
-            if !self.mode_lays.is_empty() {
+            if !self.sort_lays.is_empty() {
                 widgets::draw_strip(
                     p,
-                    &self.mode_tabs,
-                    &self.mode_lays,
+                    &self.sort_tabs,
+                    &self.sort_lays,
                     cy,
                     STRIP_H,
                     0.0,
                     TabGround::Plated {
-                        pop: self.mode_pop.scale(0),
+                        pop: self.sort_pop.scale(0),
                     },
                 );
             }
             if f.records_stops() {
+                for (i, elem) in [ELEM_MODE_WATCH, ELEM_MODE_DOWNLOAD].into_iter().enumerate() {
+                    if let Some(lay) = self.mode_lays.get(i) {
+                        let r = widgets::strip_pill_rect(lay, my, STRIP_H);
+                        f.stop(
+                            p,
+                            Stop {
+                                key: self.key(elem),
+                                rect: r,
+                                rest_rect: r,
+                                clip: panel,
+                                hover: Hover::Focus,
+                                activate: Activate::Immediate,
+                            },
+                        );
+                    }
+                }
                 for (i, (flt, _)) in self.filters.iter().enumerate() {
                     if let Some(lay) = self.filter_lays.get(i) {
                         let r = widgets::strip_pill_rect(lay, cy, STRIP_H);
@@ -1479,8 +1715,11 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
                         );
                     }
                 }
-                for (i, elem) in [ELEM_MODE_WATCH, ELEM_MODE_DOWNLOAD].into_iter().enumerate() {
-                    if let Some(lay) = self.mode_lays.get(i) {
+                for (i, elem) in [ELEM_SORT_SCORE, ELEM_SORT_SEEDS, ELEM_SORT_NEWEST]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let Some(lay) = self.sort_lays.get(i) {
                         let r = widgets::strip_pill_rect(lay, cy, STRIP_H);
                         f.stop(
                             p,

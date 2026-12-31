@@ -210,12 +210,14 @@ pub(crate) struct OnlineRelease {
     pub seeders: i64,
     pub leechers: i64,
     pub size: u64,
+    pub publish_date: i64,
     pub score: i64,
     pub resolution: String,
     pub source: String,
     pub codec: String,
     pub audio_codec: String,
     pub hdr: Vec<String>,
+    pub eps: Vec<(i32, i32)>,
     pub ru_groups: Vec<String>,
     pub voices_by_type: Vec<(String, Vec<String>)>,
     pub no_ru_audio: Option<String>,
@@ -250,6 +252,7 @@ impl OnlineRelease {
         let seeders = v.get("seeders").and_then(Value::as_i64).unwrap_or(0);
         let leechers = v.get("leechers").and_then(Value::as_i64).unwrap_or(0);
         let size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let publish_date = v.get("publish_date").and_then(Value::as_i64).unwrap_or(0);
         let score = v.get("score").and_then(Value::as_i64).unwrap_or(0);
         let resolution = v
             .get("resolution")
@@ -274,6 +277,20 @@ impl OnlineRelease {
                 arr.iter()
                     .filter_map(Value::as_str)
                     .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let eps = v
+            .get("eps")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|pair| {
+                        let p = pair.as_array()?;
+                        let s = p.first()?.as_i64()? as i32;
+                        let e = p.get(1)?.as_i64()? as i32;
+                        (s > 0 && e >= 0).then_some((s, e))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -306,12 +323,14 @@ impl OnlineRelease {
             seeders,
             leechers,
             size,
+            publish_date,
             score,
             resolution,
             source,
             codec,
             audio_codec,
             hdr,
+            eps,
             ru_groups,
             voices_by_type: Vec::new(),
             no_ru_audio: None,
@@ -482,6 +501,74 @@ impl OnlineRelease {
         self.fmt_size_short().unwrap_or_default()
     }
 
+    /// Upload date formatted as `DD.MM.YYYY` from Unix timestamp seconds (`publish_date`).
+    pub(crate) fn publish_date_label(&self) -> Option<String> {
+        if self.publish_date <= 0 {
+            return None;
+        }
+        let (y, m, d) = unix_days_to_ymd(self.publish_date.div_euclid(86_400));
+        if !(1990..=2100).contains(&y) {
+            return None;
+        }
+        Some(format!("{d:02}.{m:02}.{y:04}"))
+    }
+
+    /// Compact season / episode coverage label for series releases (e.g. `Сезон 3 · 1–8 из 10`,
+    /// `Сезон 3 · 5 серия`, `Сезон 3`, `Сезоны 1–4`). Returns `None` for movies.
+    pub(crate) fn series_scope_label(&self) -> Option<String> {
+        if self.eps.is_empty() {
+            return None;
+        }
+        let mut by_season: std::collections::BTreeMap<i32, Vec<i32>> =
+            std::collections::BTreeMap::new();
+        for &(s, e) in &self.eps {
+            let entry = by_season.entry(s).or_default();
+            if e > 0 && !entry.contains(&e) {
+                entry.push(e);
+            }
+        }
+        if by_season.is_empty() {
+            return None;
+        }
+        if by_season.len() == 1 {
+            let (&season, eps_raw) = by_season.iter().next()?;
+            let mut eps = eps_raw.clone();
+            eps.sort_unstable();
+            if eps.is_empty() {
+                return Some(format!("Сезон {season}"));
+            }
+            if eps.len() == 1 {
+                return Some(format!("Сезон {season} \u{b7} {} серия", eps[0]));
+            }
+            let ranges = format_int_ranges(&eps);
+            if let Some(total) = total_episodes_in_title(&self.title) {
+                if total >= *eps.last().unwrap_or(&0) {
+                    return Some(format!("Сезон {season} \u{b7} {ranges} из {total}"));
+                }
+            }
+            return Some(format!("Сезон {season} \u{b7} {ranges} серии"));
+        }
+
+        // Multiple seasons in one pack
+        let all_full = by_season.values().all(Vec::is_empty);
+        if all_full {
+            let seasons: Vec<i32> = by_season.keys().copied().collect();
+            return Some(format!("Сезоны {}", format_int_ranges(&seasons)));
+        }
+        let parts: Vec<String> = by_season
+            .into_iter()
+            .map(|(s, mut eps)| {
+                eps.sort_unstable();
+                if eps.is_empty() {
+                    format!("S{s:02}")
+                } else {
+                    format!("S{s:02} ({})", format_int_ranges(&eps))
+                }
+            })
+            .collect();
+        Some(parts.join(", "))
+    }
+
     /// Clean voiceover / audio description for a release row — strips technical video/source/HDR/resolution
     /// tokens (which already live in the right-hand badges `[WEB-DL] [4K] [DV]` / `[SDR]`).
     pub(crate) fn voices_line(&self) -> String {
@@ -562,6 +649,63 @@ impl OnlineRelease {
     }
 }
 
+/// Howard Hinnant's civil-from-days algorithm: Unix days (1970-01-01 = 0) -> `(year, month, day)`.
+fn unix_days_to_ymd(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y, m as u32, d as u32)
+}
+
+/// Format sorted unique integers as compact ranges (`[1,2,3,5]` -> `"1–3, 5"`).
+fn format_int_ranges(nums: &[i32]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < nums.len() {
+        let start = nums[i];
+        let mut end = start;
+        while i + 1 < nums.len() && nums[i + 1] == end + 1 {
+            i += 1;
+            end = nums[i];
+        }
+        if start == end {
+            parts.push(start.to_string());
+        } else {
+            parts.push(format!("{start}\u{2013}{end}"));
+        }
+        i += 1;
+    }
+    parts.join(", ")
+}
+
+/// Extract total episode count from common RU tracker markers like `из 10` / `of 10`.
+fn total_episodes_in_title(title: &str) -> Option<i32> {
+    let lower = title.to_lowercase();
+    for needle in [" из ", " of "] {
+        if let Some(pos) = lower.find(needle) {
+            let rest = &lower[pos + needle.len()..];
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<i32>() {
+                if (2..=200).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Format type-grouped studios from `/api/search/voices` into a readable TV line:
 /// `Дубляж: Bravo Records, Red Head Sound · MVO: LostFilm, TVShows · Автор.: Юрий Сербин`.
 fn format_voices_by_type(groups: &[(String, Vec<String>)]) -> String {
@@ -589,6 +733,19 @@ fn format_voices_by_type(groups: &[(String, Vec<String>)]) -> String {
             _ => push_uniq(&mut other, names),
         }
     }
+
+    // Keep each studio under its highest-priority type (DUB > MVO > DVO > Автор.)
+    // so summary lines without a repeated type tag never duplicate DUB studios into MVO.
+    let contains_ci = |list: &[String], name: &str| list.iter().any(|x| x.eq_ignore_ascii_case(name));
+    mvo.retain(|n| !contains_ci(&dub, n));
+    dvo.retain(|n| !contains_ci(&dub, n) && !contains_ci(&mvo, n));
+    avo.retain(|n| !contains_ci(&dub, n) && !contains_ci(&mvo, n) && !contains_ci(&dvo, n));
+    other.retain(|n| {
+        !contains_ci(&dub, n)
+            && !contains_ci(&mvo, n)
+            && !contains_ci(&dvo, n)
+            && !contains_ci(&avo, n)
+    });
 
     let mut parts: Vec<String> = Vec::new();
     if !dub.is_empty() {
@@ -951,7 +1108,34 @@ mod tests {
         );
 
         // Verified non-Russian release shows clear notice instead of misleading fallback tags.
-        grouped.no_ru_audio = Some("Без русской озвучки (Укр.)".into());
-        assert_eq!(grouped.voices_line(), "Без русской озвучки (Укр.)");
+        grouped.no_ru_audio = Some("Без русской озвучки".into());
+        assert_eq!(grouped.voices_line(), "Без русской озвучки");
+
+        // Publish date formatting (1715806800 = 2024-05-15 UTC).
+        grouped.publish_date = 1_715_806_800;
+        assert_eq!(grouped.publish_date_label().as_deref(), Some("15.05.2024"));
+
+        // Series season/episode labels.
+        let mut s_full = rel("Извне / From [S03] (2024) WEB-DL 1080p", "h264", &[], &[]);
+        s_full.eps = vec![(3, 0)];
+        assert_eq!(s_full.series_scope_label().as_deref(), Some("Сезон 3"));
+
+        let mut s_multi = rel("Извне / From [S01-S04] (2022-2026) WEB-DL 1080p", "h264", &[], &[]);
+        s_multi.eps = vec![(1, 0), (2, 0), (3, 0), (4, 0)];
+        assert_eq!(s_multi.series_scope_label().as_deref(), Some("Сезоны 1\u{2013}4"));
+
+        let mut s_part = rel("Извне / From [04x01-08 из 10] (2026) WEB-DL 1080p", "h264", &[], &[]);
+        s_part.eps = (1..=8).map(|e| (4, e)).collect();
+        assert_eq!(
+            s_part.series_scope_label().as_deref(),
+            Some("Сезон 4 \u{b7} 1\u{2013}8 из 10")
+        );
+
+        let mut s_one = rel("Извне / From S03E05 (2024) WEB-DL 1080p", "h264", &[], &[]);
+        s_one.eps = vec![(3, 5)];
+        assert_eq!(
+            s_one.series_scope_label().as_deref(),
+            Some("Сезон 3 \u{b7} 5 серия")
+        );
     }
 }

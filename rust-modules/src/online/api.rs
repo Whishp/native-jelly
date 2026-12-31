@@ -504,7 +504,6 @@ pub(crate) struct ReleaseVoices {
     pub voices_by_type: Vec<(String, Vec<String>)>,
     pub voice_types: Vec<String>,
     pub status: String,
-    pub has_uk_subs: bool,
 }
 
 /// `POST /api/search/voices` — fetch exact voiceover studio list from the release's tracker page.
@@ -567,21 +566,11 @@ pub(crate) fn fetch_release_voices(release: &OnlineRelease) -> Result<ReleaseVoi
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let has_uk_subs = v
-        .get("subtitles")
-        .and_then(|s| s.get("languages"))
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .any(|l| l.eq_ignore_ascii_case("uk"))
-        });
     Ok(ReleaseVoices {
         voices,
         voices_by_type,
         voice_types,
         status,
-        has_uk_subs,
     })
 }
 

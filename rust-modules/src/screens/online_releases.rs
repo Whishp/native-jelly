@@ -21,7 +21,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use crate::catalog::ServerId;
 use crate::online::{
     ApiError, OnlineCard, OnlinePlayMeta, OnlineRelease, PlaybackDecl, PreparedStream,
-    ReleaseVoices, TvBadgeTone,
+    ReleaseVoices,
 };
 use crate::screens::registry::{AppFx, AppLike, ContentReq, MetadataLike, OnlineCmd};
 use crate::ui::frame::Budget;
@@ -76,14 +76,14 @@ impl LogicalState for OnlineReleasesArg {
     }
 }
 
-// Wide native frosted glass panel: 1620x860 centered on 1920x1080
-const PANEL_W: f32 = 1620.0;
-const PANEL_H: f32 = 860.0;
+// Wide native frosted glass panel: 1760x920 centered on 1920x1080 (no redundant footer)
+const PANEL_W: f32 = 1760.0;
+const PANEL_H: f32 = 920.0;
 const PANEL_RAD: f32 = 22.0;
 const PAD_X: f32 = 36.0;
 const HEADER_H: f32 = 76.0;
 const CONTROLS_H: f32 = 58.0;
-const FOOTER_H: f32 = 86.0;
+const FOOTER_H: f32 = 20.0;
 const STRIP_H: f32 = 44.0;
 const RISE: f32 = Popover::RISE;
 
@@ -191,7 +191,7 @@ fn release_headline(rel: &OnlineRelease) -> String {
     }
 }
 
-/// Clean subtitle for a release row: Size · Seeders · Peers (+ meaningful TV note only).
+/// Clean subtitle for a release row: Size · Seeders · Peers · Direct / Нужен транскод.
 fn release_subline(rel: &OnlineRelease) -> String {
     let mut parts: Vec<String> = Vec::new();
     let sz = rel.size_label();
@@ -200,11 +200,7 @@ fn release_subline(rel: &OnlineRelease) -> String {
     }
     parts.push(format!("Сиды {}", rel.seeders));
     parts.push(format!("Пиры {}", rel.leechers));
-    // Only surface compatibility notes that actually matter on LG TV — zero "TV OK" noise!
-    let (tv_lbl, tv_tone) = rel.tv_badge();
-    if tv_tone != TvBadgeTone::Ok || tv_lbl == "DV P7→8.1" {
-        parts.push(tv_lbl.to_owned());
-    }
+    parts.push(rel.playback_mode_label().to_owned());
     parts.join(" \u{b7} ")
 }
 
@@ -286,7 +282,7 @@ impl OnlineReleasesScreen {
     pub(crate) fn new(entry: EntryId, arg: OnlineReleasesArg) -> Self {
         let auto_play = arg.auto_play;
         let mut table = TableView::new();
-        table.compact = false;
+        table.compact = true;
         table.list_focused = true;
         let (voice_tx, voice_rx) = mpsc::channel();
         Self {
@@ -536,6 +532,7 @@ impl OnlineReleasesScreen {
             for (pos, &ri) in self.filtered.iter().enumerate() {
                 let rel = &self.releases[ri];
                 let mut row = Row::new(release_headline(rel))
+                    .wrap_label(true)
                     .detail(release_subline(rel))
                     .checked(pos == 0 && rel.is_live())
                     .dim(!rel.is_live());
@@ -1342,17 +1339,32 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
             }
             s
         };
-        let right_summary = if self.releases_rx.is_some() {
-            "Поиск…".to_owned()
+        let (right_summary, right_col) = if self.state.busy {
+            (self.status_line.clone(), theme::TEXT_PRIMARY)
+        } else if !self.status_line.is_empty() {
+            let col = if self.status_is_error {
+                theme::DANGER
+            } else {
+                theme::DIAG_LINK_SUSTAINS
+            };
+            (self.status_line.clone(), col)
         } else if !self.state.files_view && !self.releases.is_empty() {
-            format!("Показано: {}", self.filtered.len())
+            (format!("Показано: {}", self.filtered.len()), theme::TEXT_TERTIARY)
         } else {
-            String::new()
+            (String::new(), theme::TEXT_TERTIARY)
+        };
+        let spinner_extra = if self.state.busy {
+            Spinner::inline_gutter()
+        } else {
+            0.0
         };
         let right_w = if right_summary.is_empty() {
             0.0
         } else {
-            f.measure.width_str(&right_summary, theme::size::CAPTION, false) + space::LG
+            (f.measure.width_str(&right_summary, theme::size::CAPTION, false)
+                + spinner_extra
+                + space::LG)
+                .min(panel.w * 0.45)
         };
         let title_elided = nj_gfx::text::elide_by(
             &title_str,
@@ -1371,13 +1383,27 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
             1,
         );
         if !right_summary.is_empty() {
-            let rc = cstr(&right_summary);
+            let max_rw = (panel.w * 0.45 - spinner_extra).max(120.0);
+            let elided_right = nj_gfx::text::elide_by(&right_summary, max_rw, false, |t| {
+                f.measure.width_str(t, theme::size::CAPTION, false)
+            });
+            if self.state.busy {
+                let tw = f.measure.width_str(&elided_right, theme::size::CAPTION, false);
+                Spinner::leading(
+                    panel.x + panel.w - PAD_X - tw - Spinner::inline_gutter(),
+                    panel.y + 38.0,
+                )
+                .phase(f.cx.tick.ms)
+                .tint(theme::TEXT_PRIMARY)
+                .draw(&Env::inert(), p);
+            }
+            let rc = cstr(&elided_right);
             p.text(
                 rc.as_ptr(),
                 panel.x + panel.w - PAD_X,
                 panel.y + 28.0,
                 theme::size::CAPTION,
-                theme::TEXT_TERTIARY,
+                right_col,
                 2,
                 0,
             );
@@ -1468,133 +1494,6 @@ impl<H: AppLike + MetadataLike> Screen<H> for OnlineReleasesScreen {
                     },
                 );
             });
-        }
-
-        // Clean 2-line footer: full original torrent title + action hint / live status
-        let footer_top = table_r.y + table_r.h;
-        p.rect(
-            Rect::new(panel.x + PAD_X, footer_top, panel.w - 2.0 * PAD_X, 1.0),
-            0.0,
-            theme::HAIRLINE,
-            theme::HAIRLINE,
-            0.0,
-        );
-
-        if self.state.busy {
-            let fy = footer_top + 28.0;
-            Spinner::leading(panel.x + PAD_X, fy + 10.0)
-                .phase(f.cx.tick.ms)
-                .tint(theme::TEXT_PRIMARY)
-                .draw(&Env::inert(), p);
-            let sc = cstr(&self.status_line);
-            p.text(
-                sc.as_ptr(),
-                panel.x + PAD_X + Spinner::inline_gutter(),
-                fy,
-                theme::size::LABEL,
-                theme::TEXT_PRIMARY,
-                0,
-                0,
-            );
-        } else if !self.status_line.is_empty() {
-            let col = if self.status_is_error {
-                theme::DANGER
-            } else {
-                theme::DIAG_LINK_SUSTAINS
-            };
-            let sc = cstr(&self.status_line);
-            p.text(
-                sc.as_ptr(),
-                panel.x + PAD_X,
-                footer_top + 28.0,
-                theme::size::LABEL,
-                col,
-                0,
-                0,
-            );
-        } else if !self.state.files_view {
-            let hl_rel = usize::try_from(self.table.sel)
-                .ok()
-                .and_then(|pos| self.filtered.get(pos))
-                .and_then(|&ri| self.releases.get(ri));
-            if let Some(rel) = hl_rel {
-                // Line 1: Full verified voice list when >6 studios, else full original release title
-                let footer_line1 = if rel.ru_groups.len() > 6 {
-                    format!("Озвучки: {}", rel.ru_groups.join(", "))
-                } else {
-                    rel.title.clone()
-                };
-                let full_title = nj_gfx::text::elide_by(
-                    &footer_line1,
-                    panel.w - 2.0 * PAD_X,
-                    false,
-                    |t| f.measure.width_str(t, theme::size::CAPTION, false),
-                );
-                let ftc = cstr(&full_title);
-                p.text(
-                    ftc.as_ptr(),
-                    panel.x + PAD_X,
-                    footer_top + 14.0,
-                    theme::size::CAPTION,
-                    theme::TEXT_SECONDARY,
-                    0,
-                    0,
-                );
-
-                // Line 2: Clear action hint (left) + TV warning ONLY if present (right)
-                let hint = match self.state.mode {
-                    ActionMode::Watch => "OK — Смотреть онлайн  ·  Назад — закрыть",
-                    ActionMode::Download => "OK — Скачать через Videolibarr  ·  Назад — закрыть",
-                };
-                let warn = rel.tv_warning_summary();
-                let warn_w = warn
-                    .as_deref()
-                    .map(|w| f.measure.width_str(w, theme::size::MICRO, true) + space::LG)
-                    .unwrap_or(0.0);
-                if let Some(ref w) = warn {
-                    let (_, tone) = rel.tv_badge();
-                    let col = match tone {
-                        TvBadgeTone::Ok => theme::DIAG_LINK_SUSTAINS,
-                        TvBadgeTone::Warn => theme::CAUTION,
-                        TvBadgeTone::Danger => theme::DANGER,
-                    };
-                    let wc = cstr(w);
-                    p.text(
-                        wc.as_ptr(),
-                        panel.x + panel.w - PAD_X,
-                        footer_top + 48.0,
-                        theme::size::MICRO,
-                        col,
-                        2,
-                        1,
-                    );
-                }
-                let avail_w = (panel.w - 2.0 * PAD_X - warn_w).max(80.0);
-                let elided_hint = nj_gfx::text::elide_by(hint, avail_w, false, |t| {
-                    f.measure.width_str(t, theme::size::MICRO, false)
-                });
-                let hc = cstr(&elided_hint);
-                p.text(
-                    hc.as_ptr(),
-                    panel.x + PAD_X,
-                    footer_top + 48.0,
-                    theme::size::MICRO,
-                    theme::TEXT_TERTIARY,
-                    0,
-                    0,
-                );
-            }
-        } else {
-            let hc = cstr("OK — Запустить выбранный файл  ·  Назад — вернуться к раздачам");
-            p.text(
-                hc.as_ptr(),
-                panel.x + PAD_X,
-                footer_top + 28.0,
-                theme::size::CAPTION,
-                theme::TEXT_TERTIARY,
-                0,
-                0,
-            );
         }
     }
 

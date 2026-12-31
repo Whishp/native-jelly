@@ -203,13 +203,6 @@ pub(crate) struct OnlineSeason {
     pub episodes: Vec<OnlineEpisode>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TvBadgeTone {
-    Ok,
-    Warn,
-    Danger,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct OnlineRelease {
     pub title: String,
@@ -480,20 +473,10 @@ impl OnlineRelease {
     /// Clean voiceover / audio description for a release row — strips technical video/source/HDR/resolution
     /// tokens (which already live in the right-hand badges `[WEB-DL] [4K] [DV]` / `[SDR]`).
     pub(crate) fn voices_line(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        let dub_tag = rutor_dub_tag(&self.title);
         if !self.ru_groups.is_empty() {
-            if let Some(tag) = dub_tag {
-                parts.push(tag.to_owned());
-            }
-            let shown: Vec<&str> = self.ru_groups.iter().take(6).map(String::as_str).collect();
-            let mut joined = shown.join(", ");
-            if self.ru_groups.len() > 6 {
-                joined.push_str(&format!(" (+{})", self.ru_groups.len() - 6));
-            }
-            parts.push(joined);
-            return parts.join(" \u{b7} ");
+            return self.ru_groups.join(", ");
         }
+        let dub_tag = rutor_dub_tag(&self.title);
         if let Some(idx) = self.title.find('|') {
             let mut tokens: Vec<String> = Vec::new();
             for seg in self.title[idx + 1..].split('|') {
@@ -519,21 +502,15 @@ impl OnlineRelease {
         "Оригинал / без описания озвучки".to_owned()
     }
 
-    pub(crate) fn tv_badge(&self) -> (&'static str, TvBadgeTone) {
-        if self.tv_compat_warnings.iter().any(|w| w == "avi_container") {
-            return ("AVI!", TvBadgeTone::Danger);
+    /// Honest playback mode label for LG webOS online streaming (no internal DV conversion clutter):
+    /// `Direct` for all native-decodable streams (including UHD BDRemux DV), or `Нужен транскод`
+    /// only when the container/audio cannot direct-play on LG TV (AVI / DTS-only).
+    pub(crate) fn playback_mode_label(&self) -> &'static str {
+        if self.has_blocking_tv_warn() {
+            "Нужен транскод"
+        } else {
+            "Direct"
         }
-        if self.tv_compat_warnings.iter().any(|w| w == "dts") {
-            return ("DTS→AC3", TvBadgeTone::Warn);
-        }
-        if self.tv_compat_warnings.iter().any(|w| w == "dv_mkv_p7") {
-            return ("DV P7→8.1", TvBadgeTone::Ok);
-        }
-        let decl = self.playback_decl();
-        if decl.dovi_profile > 0 {
-            return ("DV OK", TvBadgeTone::Ok);
-        }
-        ("TV OK", TvBadgeTone::Ok)
     }
 
     /// Compact primary row title readable from 3 m on a TV without getting clipped by a repeated movie name.
@@ -561,29 +538,6 @@ impl OnlineRelease {
             return self.title.clone();
         }
         parts.join(" · ")
-    }
-
-    /// Human-readable LG TV compatibility notes for the left-hand inspector copy.
-    pub(crate) fn tv_warning_summary(&self) -> Option<String> {
-        if self.tv_compat_warnings.is_empty() {
-            return None;
-        }
-        let msgs: Vec<&str> = self
-            .tv_compat_warnings
-            .iter()
-            .map(|w| match w.as_str() {
-                "dv_mkv_p7" => "DV P7 MKV (автоконвертация в DV 8.1 на ТВ)",
-                "dts" => "DTS (на ТВ без ресивера — автоконвертация в AC-3)",
-                "avi_container" => "контейнер AVI (устаревший формат)",
-                other => other,
-            })
-            .collect();
-        let prefix = if self.has_blocking_tv_warn() {
-            "TV!: "
-        } else {
-            "LG TV: "
-        };
-        Some(format!("{prefix}{}", msgs.join("; ")))
     }
 }
 
@@ -905,12 +859,13 @@ mod tests {
         let hdr = rel("Movie (2026) WEB-DL 2160p HDR10", "hevc", &["hdr10"], &["dts"]);
         assert_eq!(hdr.playback_decl().dovi_profile, 0);
         assert!(hdr.row_title().starts_with("[TV!]"));
-        assert_eq!(hdr.tv_badge(), ("DTS→AC3", TvBadgeTone::Warn));
+        assert_eq!(hdr.playback_mode_label(), "Нужен транскод");
 
         // RuTor pipe marker `| D, P, A` expands cleanly, strips video tech, and non-HDR gets SDR badge.
         let dub = rel("Фильм (2026) WEB-DL 1080p | 4K | HDR | Dolby Vision | D, P, A", "h264", &[], &[]);
         assert_eq!(dub.voices_line(), "Дубляж, Проф., Автор.");
         assert_eq!(dub.hdr_badge(), "SDR");
-        assert_eq!(dub.tv_badge(), ("TV OK", TvBadgeTone::Ok));
+        assert_eq!(dub.playback_mode_label(), "Direct");
+        assert_eq!(p7.playback_mode_label(), "Direct");
     }
 }

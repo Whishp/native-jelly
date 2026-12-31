@@ -93,6 +93,9 @@ pub struct Row {
     /// [`TableView::fit_notes`] has measured it). A cache of a pure function of (text, width,
     /// measure), so it lives in a `Cell` and draw may refresh it through `&self`.
     pub(crate) note_lines: std::cell::Cell<u8>,
+    /// Opt-in multi-line wrapping for long server labels (e.g. full voiceover studio lists).
+    pub wrap_label: bool,
+    pub(crate) label_lines: std::cell::Cell<u8>,
 }
 /// A switch's state in words.
 fn toggle_word(on: bool) -> &'static str {
@@ -119,6 +122,8 @@ impl Row {
             sep: false,
             destructive: false,
             note_lines: std::cell::Cell::new(1),
+            wrap_label: false,
+            label_lines: std::cell::Cell::new(1),
         }
     }
     /// A [`Row::note`]: `sep` with text (a bare `sep` is the hairline).
@@ -243,16 +248,28 @@ impl Row {
         self.destructive = v;
         self
     }
+    /// Opt-in multi-line wrapping for long labels (up to 3 lines).
+    pub fn wrap_label(mut self, v: bool) -> Self {
+        self.wrap_label = v;
+        self
+    }
     fn height(&self) -> f32 {
         if self.sep && self.label.is_empty() {
             SEP_H // the hairline
         } else if self.is_note() {
             // a `note`: its wrapped CAPTION lines plus air, never shorter than a plain row
             (f32::from(self.note_lines.get()) * NOTE_LEADING + 2.0 * NOTE_PAD).max(ROW_H)
-        } else if self.detail.is_empty() {
-            ROW_H // a plain row with no detail line
         } else {
-            ROW_H_TALL
+            let extra = if self.wrap_label && self.label_lines.get() > 1 {
+                f32::from(self.label_lines.get() - 1) * 34.0
+            } else {
+                0.0
+            };
+            if self.detail.is_empty() {
+                ROW_H + extra // a plain row with no detail line
+            } else {
+                ROW_H_TALL + extra
+            }
         }
     }
 }
@@ -1239,6 +1256,24 @@ impl TableView {
             let lines = lines.clamp(1, u8::MAX as usize) as u8;
             rewrapped |= row.note_lines.replace(lines) != lines;
         }
+        let (lsz, lbold) = self.label_style();
+        for sec in &self.sections {
+            for row in &sec.rows {
+                if !row.wrap_label {
+                    continue;
+                }
+                let tw = self.label_width(row, frame_w, measure);
+                let mut tv = crate::ui::text_view::TextView::new(&row.label, lsz, theme::TEXT_PRIMARY)
+                    .with_measure(measure)
+                    .leading(34.0)
+                    .max_lines(3);
+                if lbold {
+                    tv = tv.bold();
+                }
+                let lines = tv.line_count(tw).clamp(1, 3) as u8;
+                rewrapped |= row.label_lines.replace(lines) != lines;
+            }
+        }
         if rewrapped {
             // a note's height is its line count: every row below it moved
             *self.layout.borrow_mut() = None;
@@ -1982,20 +2017,48 @@ impl TableView {
             (theme::size::HEADLINE, 1)
         };
         let text_w = self.label_width(row, frame.w, measure);
-        let lbl = nj_gfx::text::elide_by(&row.label, text_w, false, |t| {
-            measure.width_str(t, lsz, lbold != 0)
-        });
-        if let Ok(cs) = CString::new(lbl) {
-            if two_line {
-                p.text(cs.as_ptr(), label_x, title_y, tsz, base, 0, tbold);
+        let wrapped_lines = if row.wrap_label {
+            row.label_lines.get() as usize
+        } else {
+            1
+        };
+        let detail_y = if wrapped_lines > 1 {
+            let lead = 34.0f32;
+            let ink_h = (wrapped_lines.saturating_sub(1)) as f32 * lead + measure.cap_h(tsz);
+            let (d_top, d_base) = nj_gfx::text::text_cap_band(theme::size::CAPTION, 0);
+            let d_cap = if two_line { d_base - d_top } else { 0.0 };
+            let total_h = if two_line {
+                ink_h + ROW_SUB_GAP + d_cap
             } else {
-                let mut lab = Label::new(cs.as_ptr(), lsz, base);
-                if lbold == 1 {
-                    lab = lab.bold();
-                }
-                lab.draw(p, Rect::new(label_x, sy, 0.0, h));
+                ink_h
+            };
+            let block_top = sy + (h - total_h) * 0.5;
+            let mut tv = crate::ui::text_view::TextView::new(&row.label, tsz, base)
+                .with_measure(measure)
+                .leading(lead)
+                .max_lines(3);
+            if tbold == 1 {
+                tv = tv.bold();
             }
-        }
+            tv.draw(p, Rect::new(label_x, block_top, text_w, ink_h));
+            block_top + ink_h + ROW_SUB_GAP - d_top
+        } else {
+            let lbl = nj_gfx::text::elide_by(&row.label, text_w, false, |t| {
+                measure.width_str(t, lsz, lbold != 0)
+            });
+            if let Ok(cs) = CString::new(lbl) {
+                if two_line {
+                    p.text(cs.as_ptr(), label_x, title_y, tsz, base, 0, tbold);
+                } else {
+                    let mut lab = Label::new(cs.as_ptr(), lsz, base);
+                    if lbold == 1 {
+                        lab = lab.bold();
+                    }
+                    lab.draw(p, Rect::new(label_x, sy, 0.0, h));
+                }
+            }
+            detail_y
+        };
         // detail sub-line, elided (long Cyrillic descriptors would run off the edge) — to the
         // SAME right edge as the label above it, because the design system puts the pair in one
         // `flex:1` box. It used to elide against the bare row width, which was harmless only

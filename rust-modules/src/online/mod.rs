@@ -22,5 +22,5 @@ pub(crate) use config::{
 pub(crate) use models::{
     format_rk, parse_rk, OnlineCard, OnlineEpisode, OnlineKind, OnlinePlayMeta,
     OnlineProgressEntry, OnlineRelease, OnlineSeason, OnlineShelf, OnlineSource, PlaybackDecl,
-    PreparedStream, StreamStatus, TvBadgeTone,
+    PreparedStream, StreamStatus,
 };
